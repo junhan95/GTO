@@ -1,4 +1,4 @@
-import { Card, rankValue } from './deck';
+import { Card, rankValue, Rank, Suit } from './deck';
 
 export enum HandRank {
   HIGH_CARD = 0,
@@ -121,3 +121,74 @@ export function evaluateBestHand(holeCards: [Card, Card], community: Card[]): Ha
 export function handStrengthNorm(result: HandResult): number {
   return result.rank / HandRank.STRAIGHT_FLUSH;
 }
+
+/** Calculate Monte Carlo equity of Hero hand against random hands of active opponents on a given board */
+export function calculateEquity(
+  heroCards: [Card, Card],
+  community: Card[],
+  numActiveOpponents: number,
+  iterations: number = 300
+): number {
+  if (numActiveOpponents <= 0) return 1.0;
+  
+  const used = new Set(
+    [...heroCards, ...community].map(c => `${c.rank}${c.suit}`)
+  );
+  
+  const RANK_ORDER: Rank[] = ['A', 'K', 'Q', 'J', 'T', '9', '8', '7', '6', '5', '4', '3', '2'];
+  const SUITS: Suit[] = ['s', 'h', 'd', 'c'];
+  const baseDeck: Card[] = [];
+  for (const r of RANK_ORDER) {
+    for (const s of SUITS) {
+      if (!used.has(`${r}${s}`)) {
+        baseDeck.push({ rank: r, suit: s });
+      }
+    }
+  }
+
+  let wins = 0;
+  let splits = 0;
+
+  for (let iter = 0; iter < iterations; iter++) {
+    const tempDeck = [...baseDeck];
+    // Shuffle tempDeck
+    for (let i = tempDeck.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const temp = tempDeck[i];
+      tempDeck[i] = tempDeck[j];
+      tempDeck[j] = temp;
+    }
+
+    let deckIdx = 0;
+    // Deal opponent cards
+    const oppCards: [Card, Card][] = [];
+    for (let o = 0; o < numActiveOpponents; o++) {
+      oppCards.push([tempDeck[deckIdx++], tempDeck[deckIdx++]]);
+    }
+
+    // Complete community cards to 5
+    const tempComm = [...community];
+    while (tempComm.length < 5) {
+      tempComm.push(tempDeck[deckIdx++]);
+    }
+
+    // Evaluate
+    const heroScore = evaluateBestHand(heroCards, tempComm).score;
+    let maxOppScore = -1;
+    for (const opp of oppCards) {
+      const oppScore = evaluateBestHand(opp, tempComm).score;
+      if (oppScore > maxOppScore) {
+        maxOppScore = oppScore;
+      }
+    }
+
+    if (heroScore > maxOppScore) {
+      wins++;
+    } else if (heroScore === maxOppScore) {
+      splits++;
+    }
+  }
+
+  return (wins + splits / 2) / iterations;
+}
+

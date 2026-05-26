@@ -1,5 +1,47 @@
 import Link from "next/link";
 
+const CURRICULUM = [
+  {
+    level: "입문 (Beginner)",
+    icon: "🌱",
+    color: "border-blue-700/60",
+    bg: "bg-blue-900/15",
+    headerColor: "text-blue-300",
+    steps: [
+      { label: "Step 1", desc: "CO / BTN 오픈 레인지 — 레이트 포지션의 넓은 레인지 이해" },
+      { label: "Step 2", desc: "SB / BB 기본 수비 개념 — 강제 투자와 팟 오즈" },
+      { label: "Step 3", desc: "프리미엄 핸드 처리 — AA/KK/QQ/AKs의 표준 플레이" },
+      { label: "Step 4", desc: "림프(Limp) vs 오픈 레이즈 — 림프가 잘못인 이유" },
+    ],
+  },
+  {
+    level: "중급 (Intermediate)",
+    icon: "📈",
+    color: "border-emerald-700/60",
+    bg: "bg-emerald-900/15",
+    headerColor: "text-emerald-300",
+    steps: [
+      { label: "Step 1", desc: "UTG / HJ 타이트 레인지 — 얼리 포지션의 핸드 선택" },
+      { label: "Step 2", desc: "3-bet 대응 (폴드·콜·4bet) — 핸드 강도별 반응" },
+      { label: "Step 3", desc: "혼합 전략(Mixed Strategy) — 같은 핸드를 다른 빈도로" },
+      { label: "Step 4", desc: "숏스택 50bb 조정 — 스택 깊이에 따른 전략 변화" },
+    ],
+  },
+  {
+    level: "고급 (Advanced)",
+    icon: "🔥",
+    color: "border-amber-700/60",
+    bg: "bg-amber-900/15",
+    headerColor: "text-amber-300",
+    steps: [
+      { label: "Step 1", desc: "25bb 셔브-오어-폴드 — 숏스택 올인 전략" },
+      { label: "Step 2", desc: "포스트플랍 C-bet 주파수 — 보드 텍스처별 베팅 빈도" },
+      { label: "Step 3", desc: "세미-블러프 & 드로우 플레이 — 폴드 에쿼티 활용" },
+      { label: "Step 4", desc: "밸류 vs 블러프 균형 — 레인지 구성의 균형 원리" },
+    ],
+  },
+] as const;
+
 const MODES = [
   {
     href: "/study",
@@ -28,17 +70,17 @@ const MODES = [
     available: true,
   },
   {
-    href: "#",
-    icon: "🌐",
-    badge: "구현중",
-    badgeColor: "bg-slate-800 text-slate-500 border-slate-700",
-    title: "온라인 가상게임",
-    desc: "실제 유저와 실시간으로 플레이하는 온라인 게임 모드입니다. 현재 서비스 준비 중입니다.",
-    features: ["실시간 멀티플레이어", "글로벌 랭킹 시스템", "토너먼트 지원", "핸드 히스토리 분석"],
-    border: "border-slate-700",
-    glow: "",
-    ctaColor: "text-slate-600",
-    available: false,
+    href: "/range-practice",
+    icon: "🎯",
+    badge: "레인지 드릴",
+    badgeColor: "bg-violet-900/50 text-violet-300 border-violet-700/60",
+    title: "레인지 드릴",
+    desc: "GTO RFI 레인지를 기반으로 핸드별 오픈/폴드 판단력을 빠르게 훈련합니다. 레인지 직관을 키우세요.",
+    features: ["169가지 핸드 무작위 출제", "포지션 · 스택 선택 가능", "GTO 오픈 빈도 즉시 피드백", "전체 레인지 매트릭스 확인"],
+    border: "border-violet-700 hover:border-violet-400",
+    glow: "hover:shadow-violet-900/30",
+    ctaColor: "text-violet-400",
+    available: true,
   },
 ] as const;
 
@@ -63,7 +105,7 @@ export default function LevelPage() {
             <p className="text-slate-400 text-lg">원하는 학습 방식을 선택하세요.</p>
           </div>
 
-          <div className="grid md:grid-cols-3 gap-5">
+          <div className="grid md:grid-cols-3 gap-5 items-stretch">
             {MODES.map((mode) => {
               const card = (
                 <div
@@ -113,6 +155,35 @@ export default function LevelPage() {
               );
             })}
           </div>
+          {/* 학습 커리큘럼 */}
+          <div className="flex flex-col gap-5">
+            <div className="text-center flex flex-col gap-1">
+              <h2 className="text-2xl font-black text-white">학습 커리큘럼</h2>
+              <p className="text-slate-400 text-sm">난이도별 단계적 학습 목표입니다. 입문부터 차례로 마스터하세요.</p>
+            </div>
+
+            <div className="grid md:grid-cols-3 gap-4">
+              {CURRICULUM.map((c) => (
+                <div key={c.level} className={`flex flex-col gap-3 p-5 rounded-2xl border-2 ${c.color} ${c.bg}`}>
+                  <div className="flex items-center gap-2">
+                    <span className="text-2xl">{c.icon}</span>
+                    <span className={`text-sm font-black ${c.headerColor}`}>{c.level}</span>
+                  </div>
+                  <ol className="flex flex-col gap-2">
+                    {c.steps.map((step) => (
+                      <li key={step.label} className="flex gap-2.5 items-start">
+                        <span className={`shrink-0 text-[10px] font-black px-1.5 py-0.5 rounded mt-0.5 ${c.bg} border ${c.color} ${c.headerColor}`}>
+                          {step.label}
+                        </span>
+                        <span className="text-xs text-slate-300 leading-relaxed">{step.desc}</span>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ))}
+            </div>
+          </div>
+
         </div>
       </div>
     </main>

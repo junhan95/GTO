@@ -478,6 +478,43 @@ export function FeedbackPanel({ result, scenario, onNext }: FeedbackPanelProps) 
             </span>
             <span>{(scenario.numPlayers ?? 2) > 2 ? "멀티웨이" : "헤즈업"}</span>
           </div>
+
+          {/* Monte Carlo equity + range percentile */}
+          {(scenario.heroEquity !== undefined || scenario.rangePercentile !== undefined) && (
+            <div className="w-full border-t border-slate-700/60 pt-3 flex flex-col gap-2">
+              {scenario.heroEquity !== undefined && (() => {
+                const eq = Math.round(scenario.heroEquity * 100);
+                const eqColor = eq >= 65 ? "text-emerald-400" : eq >= 45 ? "text-amber-400" : "text-red-400";
+                const barColor = eq >= 65 ? "bg-emerald-500" : eq >= 45 ? "bg-amber-500" : "bg-red-500";
+                return (
+                  <div className="flex flex-col gap-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-400 font-medium">Monte Carlo 에퀴티</span>
+                      <span className={`font-mono font-black text-sm ${eqColor}`}>{eq}%</span>
+                    </div>
+                    <div className="h-2 bg-slate-700 rounded-full overflow-hidden">
+                      <div className={`h-full rounded-full transition-all duration-700 ${barColor}`} style={{ width: `${eq}%` }} />
+                    </div>
+                    <p className="text-[10px] text-slate-500">
+                      {eq >= 65 ? "강한 에퀴티 — 밸류 베팅 우선 고려" : eq >= 45 ? "중간 에퀴티 — 팟 컨트롤 전략 고려" : "약한 에퀴티 — 체크/폴드 라인 선호"}
+                    </p>
+                  </div>
+                );
+              })()}
+
+              {scenario.rangePercentile !== undefined && (() => {
+                const pct = Math.round(scenario.rangePercentile * 100);
+                const topPct = 100 - pct;
+                const rankColor = topPct <= 25 ? "text-emerald-400" : topPct <= 50 ? "text-amber-400" : "text-slate-400";
+                return (
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-slate-400 font-medium">레인지 내 핸드 위치</span>
+                    <span className={`font-mono font-bold ${rankColor}`}>상위 {topPct}%</span>
+                  </div>
+                );
+              })()}
+            </div>
+          )}
         </div>
       )}
 

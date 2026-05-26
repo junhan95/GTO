@@ -1,5 +1,13 @@
 import rfiRanges from "@/data/ranges/rfi.json";
 import threeBetRanges from "@/data/ranges/3bet.json";
+import {
+  buildOpponentRange,
+  narrowRangeByAction,
+  handPercentileInRange,
+  estimateMultiwayEquity,
+  getEquityBasedGTOActions,
+  type HandRange,
+} from "./rangeEquity";
 
 export type Action = "fold" | "call" | "raise" | "threebet" | "open" | "check" | "bet";
 
@@ -14,7 +22,7 @@ export interface StreetLog {
   actions: StreetAction[];
 }
 export type Position = "UTG" | "HJ" | "CO" | "BTN" | "SB" | "BB";
-export type ScenarioType = "rfi" | "3bet" | "blind_defense" | "flop" | "turn" | "river";
+export type ScenarioType = "rfi" | "3bet" | "flop" | "turn" | "river";
 export type HandCategory = "monster" | "strong" | "medium" | "weak" | "draw" | "air";
 export type StreetMode = "preflop" | "flop" | "turn" | "river" | "all";
 export type Difficulty = "beginner" | "intermediate" | "advanced";
@@ -73,13 +81,67 @@ export interface Scenario {
   handCategory?: HandCategory;
   activeSeatPositions?: Position[]; // seats still in the pot (hero + opponents)
   facingAction?: "bet"; // opponent has bet into hero
-  opponentBetSize?: string; // "bet_50" | "bet_67"
+  opponentBetSize?: string; // "bet_50" | "bet_67" | "bet_allin"
   bettorPosition?: Position; // which opponent made the bet
   streetHistory?: StreetLog[]; // preflop + previous streets
+  /** Where hero's hand sits in the opponent's range (0=bottom, 1=top). Set by generatePostFlopScenario. */
+  rangePercentile?: number;
+  /** Hero's Monte Carlo equity vs opponent range(s). Set by generatePostFlopScenario. */
+  heroEquity?: number;
 }
 
 function getGTOActions(scenario: Scenario): GTOAction[] {
   if (scenario.type === "flop" || scenario.type === "turn" || scenario.type === "river") {
+    // ── Priority 2: equity-based GTO actions when concrete cards are available ──
+    if (scenario.heroCards && scenario.board && scenario.board.length >= 3) {
+      const oppPositions = (scenario.activeSeatPositions ?? [])
+        .filter(p => p !== scenario.position);
+
+      // Build opponent ranges from their starting ranges
+      let oppRanges: HandRange[] = oppPositions.length > 0
+        ? oppPositions.map(p => buildOpponentRange(p, scenario.stackDepth ?? "100bb"))
+        : [buildOpponentRange("BB", "100bb")];
+
+      // Priority 1: Bayesian range narrowing for later streets
+      // Assume check/call pattern on prior streets (most common line when hero has postflop action)
+      if ((scenario.type === "turn" || scenario.type === "river") && scenario.board.length >= 3) {
+        const flopBoard = scenario.board.slice(0, 3);
+        oppRanges = oppRanges.map(range => {
+          const afterCheck = narrowRangeByAction(range, flopBoard, "check");
+          return narrowRangeByAction(afterCheck, flopBoard,
+            scenario.facingAction === "bet" ? "bet" : "call");
+        });
+      }
+      if (scenario.type === "river" && scenario.board.length >= 4) {
+        const turnBoard = scenario.board.slice(0, 4);
+        oppRanges = oppRanges.map(range =>
+          narrowRangeByAction(range, turnBoard, "check"),
+        );
+      }
+
+      // Narrow by current-street opponent action (bet vs check)
+      if (scenario.facingAction === "bet") {
+        oppRanges = oppRanges.map(range =>
+          narrowRangeByAction(range, scenario.board!, "bet"),
+        );
+      }
+
+      // Use precomputed equity if available (set by generatePostFlopScenario),
+      // otherwise run Monte Carlo now (250 iterations ≈ 3–4 ms)
+      const equity = scenario.heroEquity
+        ?? estimateMultiwayEquity(scenario.heroCards, scenario.board, oppRanges, 250);
+
+      return getEquityBasedGTOActions(
+        equity,
+        scenario.isInPosition ?? true,
+        scenario.numPlayers ?? 2,
+        scenario.type,
+        scenario.facingAction === "bet",
+        scenario.opponentBetSize,
+      ).map(a => ({ ...a, action: a.action as Action })) as GTOAction[];
+    }
+
+    // Fallback: category-based tables (when heroCards not yet assigned)
     return getPostFlopGTOActions(
       scenario.handCategory ?? "air",
       scenario.isInPosition ?? true,
@@ -138,11 +200,41 @@ function getOptimalAction(gtoActions: GTOAction[]): GTOAction {
   return gtoActions.reduce((best, cur) => (cur.frequency > best.frequency ? cur : best), gtoActions[0]);
 }
 
-function calculateEvLoss(chosen: GTOAction, optimal: GTOAction, stackDepth: string): number {
-  const stackBB = parseInt(stackDepth.replace("bb", "")) || 100;
+function calculateEvLoss(chosen: GTOAction, optimal: GTOAction, scenario: Scenario): number {
+  const stackBB = parseInt((scenario.stackDepth ?? "100bb").replace("bb", "")) || 100;
+  const stackFactor = stackBB / 100;
   const baseDifference = optimal.frequency - chosen.frequency;
-  // EV loss estimate: max ~2bb per significant mistake at 100bb
-  return Math.round(baseDifference * (stackBB / 50) * 10) / 10;
+  let evLoss: number;
+  if (scenario.type === "rfi") {
+    evLoss = baseDifference * 3.5 * stackFactor;
+  } else if (scenario.type === "3bet") {
+    evLoss = baseDifference * 7.0 * stackFactor;
+  } else {
+    const pot = scenario.potSize ?? 7;
+    evLoss = baseDifference * pot * 0.35;
+  }
+
+  // Priority 1: Range percentile multiplier — mistakes with top-range hands cost more EV.
+  // Uses precomputed rangePercentile (from generatePostFlopScenario) when available;
+  // falls back to computing it on-the-fly for postflop scenarios with heroCards + board.
+  if (scenario.type !== "rfi" && scenario.type !== "3bet") {
+    let percentile = scenario.rangePercentile;
+    if (percentile === undefined && scenario.heroCards && scenario.board && scenario.board.length >= 3) {
+      const oppPos = (scenario.activeSeatPositions ?? [])
+        .filter(p => p !== scenario.position);
+      const oppRange = oppPos.length > 0
+        ? buildOpponentRange(oppPos[0], scenario.stackDepth ?? "100bb")
+        : buildOpponentRange("BB", "100bb");
+      percentile = handPercentileInRange(scenario.hand, oppRange, scenario.board);
+    }
+    if (percentile !== undefined) {
+      // Top 25% of range → 1.5× EV loss weight; top 50-75% → 1.2×; below median → 1.0×
+      const rangeMultiplier = percentile >= 0.75 ? 1.5 : percentile >= 0.50 ? 1.2 : 1.0;
+      evLoss *= rangeMultiplier;
+    }
+  }
+
+  return Math.round(evLoss * 10) / 10;
 }
 
 function getGrade(chosenFreq: number, optimalFreq: number): EvaluationResult["grade"] {
@@ -267,7 +359,7 @@ function buildExplanation(scenario: Scenario, chosen: GTOAction, gtoActions: GTO
     baseExpl = `${insight.profile || `${hand}은 ${pos}에서 오픈 레이즈 방향은 옳습니다`} (GTO 오픈 빈도 ${freqPct}%). ${posNote} 단, 올인(All-in) 사이징은 GTO 기준에서 크게 벗어난 잘못된 선택입니다.`;
   } else if (chosen.action === optimal.action && chosen.frequency >= 0.5) {
     const profile = insight.profile || `${hand}은 ${pos}에서 GTO 기준으로 ${optimal.label}이 최적입니다 (빈도 ${freqPct}%).`;
-    baseExpl = `${profile} (GTO 오픈 빈도 ${freqPct}%) 정확한 판단입니다. ${posNote}${insight.postFlop ? ` 포스트 플랍 포인트: ${insight.postFlop}` : ""}`;
+    baseExpl = `${profile} (GTO 오픈 빈도 ${freqPct}%) 정확한 판단입니다. ${posNote}${insight.postFlop ? `\n\n포스트 플랍 포인트: ${insight.postFlop}` : ""}${insight.threeBetResponse ? `\n\n3-bet 대응: ${insight.threeBetResponse}` : ""}`;
   } else if (scenario.type === "rfi" && chosen.action === "call") {
     // Limping in RFI: always 0% GTO regardless of hand
     if (optimal.action === "raise") {
@@ -289,9 +381,9 @@ function buildExplanation(scenario: Scenario, chosen: GTOAction, gtoActions: GTO
     }
   } else if (optimal.action === "raise" && chosen.action === "fold") {
     const profile = insight.profile || `${hand}은 충분한 에쿼티와 플레이어빌리티를 갖춘 핸드입니다.`;
-    baseExpl = `${profile} ${pos}에서 GTO 기준 오픈 레이즈 빈도는 ${freqPct}%입니다. ${posNote} 이 핸드는 레인지에 포함되어야 합니다.`;
+    baseExpl = `${profile} ${pos}에서 GTO 기준 오픈 레이즈 빈도는 ${freqPct}%입니다. ${posNote} 이 핸드는 레인지에 포함되어야 합니다.\n\n💡 [실전 팁]\n폴드해야 할 것처럼 느껴지는 핸드도 레이트 포지션에서는 오픈 레인지에 속할 수 있습니다. GTO 레인지 매트릭스를 참고해 포지션별 경계선 핸드를 익히세요.`;
   } else if (optimal.action === "fold" && (chosen.action === "raise" || chosen.action === "call")) {
-    baseExpl = `${pos} 포지션에서 ${hand}은 폴드가 GTO 기준입니다 (오픈 빈도 ${freqPct}%). ${posNote}${insight.profile ? ` ${insight.profile}` : ""} 이 자리에서 오픈하면 포지션 압박과 레인지 도미네이션 위험이 큽니다.`;
+    baseExpl = `${pos} 포지션에서 ${hand}은 폴드가 GTO 기준입니다 (오픈 빈도 ${freqPct}%). ${posNote}${insight.profile ? ` ${insight.profile}` : ""} 이 자리에서 오픈하면 포지션 압박과 레인지 도미네이션 위험이 큽니다.\n\n💡 [실전 팁]\n얼리 포지션에서 레인지 밖 핸드를 오픈하면 장기적으로 EV 손실이 누적됩니다. GTO 레인지 표를 반복 숙지하고 포지션별 경계를 명확히 하세요.`;
   } else if (scenario.stackDepth === "25bb" && scenario.type === "rfi" &&
              chosen.action === "raise" && chosenSize && chosenSize !== "raise_allin") {
     // 25bb: player chose a small raise instead of shoving
@@ -368,7 +460,7 @@ export function evaluateDecision(scenario: Scenario, chosenAction: Action, chose
     chosen = { ...chosen, frequency: 0 };
   }
   const optimal = getOptimalAction(gtoActions);
-  const evLoss = calculateEvLoss(chosen, optimal, scenario.stackDepth);
+  const evLoss = calculateEvLoss(chosen, optimal, scenario);
   const grade = is25bbSmallRaise ? "ok" : getGrade(chosen.frequency, optimal.frequency);
   const explanation = buildExplanation(scenario, chosen, gtoActions, chosenSize);
 
@@ -387,6 +479,25 @@ export function evaluateDecision(scenario: Scenario, chosenAction: Action, chose
 export interface ScenarioOptions {
   position?: Position;
   stackDepth?: string;
+}
+
+// ─── Weighted hand sampling ────────────────────────────────────────────────────
+// Borderline decisions (freq 0.35–0.80) are most educational; clear opens/folds less so.
+function trainingWeight(openFreq: number): number {
+  if (openFreq >= 0.80) return 0.50;  // 명확한 오픈 — 학습 효과 낮음
+  if (openFreq >= 0.35) return 1.00;  // 경계선 혼합 전략 — 가장 교육적
+  if (openFreq >= 0.05) return 0.65;  // 폴드 경향이지만 일부 빈도 존재
+  return 0.25;                         // 명확한 폴드 — 간간이 등장
+}
+
+function weightedRandomHand(hands: string[], weights: number[]): string {
+  const total = weights.reduce((a, b) => a + b, 0);
+  let r = Math.random() * total;
+  for (let i = 0; i < hands.length; i++) {
+    r -= weights[i];
+    if (r <= 0) return hands[i];
+  }
+  return hands[hands.length - 1];
 }
 
 export function generateScenario(
@@ -414,10 +525,21 @@ export function generateScenario(
     "98s", "97s", "87s", "86s", "76s", "75s", "65s", "54s",
   ];
 
-  const hand = allHands[Math.floor(Math.random() * allHands.length)];
   const position = options?.position ?? positions[Math.floor(Math.random() * positions.length)];
   const stackDepth = options?.stackDepth
     ?? defaultStackDepths[difficulty][Math.floor(Math.random() * defaultStackDepths[difficulty].length)];
+
+  // 포지션 RFI 레인지 기반 가중 샘플링 — 경계선 핸드가 더 자주 등장
+  let hand: string;
+  if (type === "rfi" || type === "3bet") {
+    type PosRangeMap = Record<string, Record<string, Record<string, { open: number }>>>;
+    const posRanges = (rfiRanges.positions as unknown as PosRangeMap)[position];
+    const stackData = posRanges?.[stackDepth] ?? posRanges?.["100bb"] ?? {};
+    const weights = allHands.map(h => trainingWeight(stackData[h]?.open ?? 0));
+    hand = weightedRandomHand(allHands, weights);
+  } else {
+    hand = allHands[Math.floor(Math.random() * allHands.length)];
+  }
 
   return {
     id: `${type}-${position}-${hand}-${Date.now()}`,
@@ -747,6 +869,14 @@ function buildFacingBetExplanation(
 
   let base = `[${streetLabel} · ${ctxLabel} · ${posLabel}] 상대 ${betSizeLabel} 베팅 대응\n내 핸드: ${label}\n${catDescs[cat]}\n\n${gtoLine}\n${isAllin ? allinNote : multiNote}`;
 
+  // ── 팁: 드로우·공기 핸드 개념 블록 ─────────────────────────────────────────
+  if (cat === "draw" && !isAllin) {
+    base += `\n\n💡 [세미-블러프 대응]\n드로우를 들고 상대 베팅을 맞았을 때 두 가지 선택지가 있습니다.\n① 콜: 팟 오즈가 드로우 완성 확률보다 유리하면 콜이 수익적입니다.\n② 레이즈(세미-블러프): 폴드 에쿼티를 추가로 얻으면서 드로우를 계속 추구합니다.\n플러시 드로우: ~35% 완성 확률 / 오픈엔드 스트레이트: ~32% 완성 확률`;
+  } else if (cat === "air" && !isAllin && chosen.action === "call") {
+    base += `\n\n💡 [블러프 캐처 개념]\n약한 핸드(공기)로 상대 베팅을 콜하는 것은 '블러프 캐처(Bluff Catcher)' 전략입니다. 상대의 블러프 빈도가 팟 오즈보다 높을 때 수익이 발생합니다. GTO 기준으로는 대부분의 공기 핸드는 폴드가 최적입니다.`;
+  }
+
+  // ── 레이즈 크기 피드백 ───────────────────────────────────────────────────
   if (!isAllin && chosen.action === "raise" && chosenSize) {
     const raiseSizeNotes: Record<string, string> = {
       raise_min: "최소 레이즈(2x)는 상대에게 매우 좋은 팟 오즈를 줍니다. 표준 레이즈(3x) 이상이 더 효과적인 압박이 됩니다.",
@@ -781,25 +911,39 @@ function buildPostFlopExplanation(
   const betPct = betAction ? Math.round(betAction.frequency * 100) : 0;
   const checkPct = Math.round((gtoActions.find(a => a.action === "check")?.frequency ?? 0) * 100);
 
+  // ── 판정: 핸드 카테고리별 상황 설명 ────────────────────────────────────────
   const catDescs: Record<HandCategory, string> = {
-    monster:  "매우 강한 핸드입니다. 밸류를 극대화하기 위해 적극적으로 베팅해야 합니다.",
-    strong:   "강한 핸드입니다. 얇은 밸류(Thin Value)를 꾸준히 추구하며 배팅 압박을 유지하세요.",
-    medium:   "중간 강도의 핸드입니다. 팟 컨트롤이 핵심 — 체크로 팟 사이즈를 관리하고 쇼다운 밸류를 지키세요.",
-    weak:     "약한 핸드입니다. 주로 체크하고 상대 베팅에는 팟 오즈와 핸드 강도를 고려해 대응합니다.",
-    draw:     "드로우 핸드입니다. 세미-블러프로 폴드 에쿼티와 드로우 에쿼티를 동시에 활용할 수 있습니다.",
-    air:      "미스 핸드입니다. 블러프 베팅은 상대 레인지가 약한 보드에서 선택적으로 사용합니다.",
+    monster: "매우 강한 핸드입니다. 밸류를 극대화하기 위해 적극적으로 베팅해야 합니다.",
+    strong:  "강한 핸드입니다. 얇은 밸류(Thin Value)를 꾸준히 추구하며 베팅 압박을 유지하세요.",
+    medium:  "중간 강도의 핸드입니다. 팟 컨트롤이 핵심 — 체크로 팟 사이즈를 관리하고 쇼다운 밸류를 지키세요.",
+    weak:    "약한 핸드입니다. 주로 체크하고 상대 베팅에는 팟 오즈와 핸드 강도를 고려해 대응합니다.",
+    draw:    "드로우 핸드입니다. 세미-블러프로 폴드 에쿼티와 드로우 에쿼티를 동시에 활용할 수 있습니다.",
+    air:     "미스 핸드입니다. 블러프 베팅은 상대 레인지가 약한 보드에서 선택적으로 사용합니다.",
   };
 
+  // ── 이유: 포지션 & 멀티웨이 맥락 ─────────────────────────────────────────
   const ipNote = isIP
     ? "포지션 이점이 있어 체크 후 상대 액션을 보고 결정할 수 있습니다."
     : "OOP에서는 먼저 액션해야 하므로 베팅 빈도를 IP보다 낮게 유지하는 것이 GTO에 가깝습니다.";
-
   const multiNote = isMultiway
     ? "멀티웨이 팟에서는 핸드 기준이 더 엄격해집니다. 두 명 이상의 상대 중 누군가는 강한 핸드를 가질 확률이 높습니다."
     : ipNote;
 
   let base = `[${streetLabel} · ${ctxLabel} · ${posLabel}] 내 핸드: ${label}\n${catDescs[cat]}\n\nGTO 기준: 체크 ${checkPct}% / 베팅 ${betPct}%\n${multiNote}`;
 
+  // ── 팁: 카테고리별 핵심 개념 블록 ─────────────────────────────────────────
+  if (cat === "draw") {
+    base += `\n\n💡 [세미-블러프 개념]\n세미-블러프는 완성되지 않은 드로우를 들고 베팅해 두 가지 수익 경로를 만드는 전략입니다.\n① 상대 폴드 시 즉각 팟 획득 (폴드 에쿼티)\n② 드로우 완성 시 강한 밸류 핸드로 전환 (리얼라이제이션 에쿼티)\n플러시/스트레이트 드로우는 1/3~1/2 팟 크기 세미-블러프가 GTO 표준입니다.`;
+  } else if (cat === "air") {
+    const bluffNote = isIP
+      ? "IP에서 공기 핸드 블러프는 보드가 상대 레인지에 불리할 때 선택적으로 사용합니다."
+      : "OOP에서 공기 핸드 블러프는 더 조심스럽게 — 상대가 쉽게 콜하거나 레이즈할 수 있습니다.";
+    base += `\n\n💡 [블러프 개념]\n블러프는 약한 핸드로 상대를 폴드시켜 팟을 가져오는 전략입니다.\n효과적인 블러프 조건:\n① 보드 텍스처가 상대 레인지보다 내 레인지에 유리한 경우\n② 백도어 드로우나 블로커 카드 보유 시 (추가 에쿼티 확보)\n③ 상대가 약한 핸드를 많이 보유한 것으로 예상되는 경우\n${bluffNote}`;
+  } else if (cat === "medium" && chosen.action === "bet") {
+    base += `\n\n💡 [팟 컨트롤 개념]\n중간 강도 핸드를 베팅하면 상대의 강한 핸드에 크게 잃을 위험이 있습니다. 체크로 팟 사이즈를 통제하고 쇼다운에서 자연스럽게 밸류를 실현하는 것이 장기 EV에 유리합니다.`;
+  }
+
+  // ── 베팅 크기 피드백 ────────────────────────────────────────────────────────
   if (chosen.action === "bet" && chosenSize) {
     const sizeMap: Record<string, string> = {
       bet_33: "1/3 팟", bet_50: "1/2 팟", bet_67: "2/3 팟", bet_100: "풀팟",
@@ -935,6 +1079,22 @@ export function generatePostFlopScenario(
   const opponents = ordered.slice(0, numPlayers - 1);
   const activeSeatPositions: Position[] = [position, ...opponents];
 
+  // Priority 1 & 2: Precompute range percentile + Monte Carlo equity.
+  // Stored in Scenario so evaluateDecision() reuses them without re-running Monte Carlo.
+  const oppRangesForGen = opponents.map(p => buildOpponentRange(p, "100bb"));
+  const primaryOppRange = oppRangesForGen[0] ?? buildOpponentRange("BB", "100bb");
+  const narrowedForGen = oppRangesForGen.map(range => {
+    let r = range;
+    if (street === "turn" || street === "river") {
+      r = narrowRangeByAction(r, board.slice(0, 3), "check");
+      r = narrowRangeByAction(r, board.slice(0, 3), "call");
+    }
+    if (street === "river") r = narrowRangeByAction(r, board.slice(0, 4), "check");
+    return r;
+  });
+  const heroEquity       = estimateMultiwayEquity(heroCards, board, narrowedForGen, 300);
+  const rangePercentile  = handPercentileInRange(hand, primaryOppRange, board);
+
   // 35% chance: hero faces opponent's bet
   const facingBet = Math.random() < 0.35;
   const _betRand = Math.random();
@@ -975,5 +1135,7 @@ export function generatePostFlopScenario(
     opponentBetSize,
     bettorPosition,
     streetHistory: buildStreetHistory(street, position, opponents, isInPosition, potType, board),
+    heroEquity,
+    rangePercentile,
   };
 }

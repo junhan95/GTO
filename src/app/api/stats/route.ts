@@ -5,6 +5,14 @@ import path from "path";
 const DATA_DIR = path.join(process.cwd(), "user_data");
 const FILE_PATH = path.join(DATA_DIR, "stats.json");
 
+// 동시 쓰기 요청을 순서대로 처리하는 직렬화 큐
+let writeQueue: Promise<void> = Promise.resolve();
+function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = writeQueue.then(fn);
+  writeQueue = next.then(() => undefined, () => undefined);
+  return next;
+}
+
 async function ensureFile() {
   try {
     await fs.mkdir(DATA_DIR, { recursive: true });
@@ -32,17 +40,20 @@ export async function GET(request: Request) {
     const userStats = statsMap[token] || null;
 
     return NextResponse.json({ success: true, data: userStats });
-  } catch (err: any) {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     console.error("Stats GET API Error:", err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
 }
 
 // 2. 통계 요약 업데이트 및 점진 누적 (POST)
 export async function POST(request: Request) {
+  const body = await request.json().catch(() => null);
+  return withWriteLock(async () => {
   try {
     await ensureFile();
-    const { sessionToken, isOptimal, evLoss, position } = await request.json();
+    const { sessionToken, isOptimal, evLoss, position } = body ?? {};
 
     if (!sessionToken) {
       return NextResponse.json({ success: false, error: "세션 토큰이 필요합니다." }, { status: 400 });
@@ -100,8 +111,10 @@ export async function POST(request: Request) {
     await fs.writeFile(FILE_PATH, JSON.stringify(statsMap, null, 2), "utf-8");
 
     return NextResponse.json({ success: true, data: statsMap[sessionToken] });
-  } catch (err: any) {
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
     console.error("Stats POST API Error:", err);
-    return NextResponse.json({ success: false, error: err.message }, { status: 500 });
+    return NextResponse.json({ success: false, error: message }, { status: 500 });
   }
+  });
 }

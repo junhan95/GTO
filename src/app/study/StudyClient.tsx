@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useReducer, useCallback, useEffect } from "react";
 import {
   Action, Difficulty, EvaluationResult, Position, Scenario,
   ScenarioOptions, StreetMode,
@@ -25,6 +25,8 @@ import rfiRanges from "@/data/ranges/rfi.json";
 interface StudyClientProps {
   difficulty: Difficulty;
   initialTableSize?: number;
+  initialPosition?: string;   // deeplink from dashboard
+  initialStreetMode?: string; // deeplink from dashboard
 }
 
 type Phase = "question" | "feedback";
@@ -57,6 +59,29 @@ const DIFFICULTY_CONFIG: Record<Difficulty, { label: string; color: string; acti
 };
 
 const STACK_OPTIONS = ["25bb", "50bb", "100bb"];
+
+const MILESTONE_LESSONS: Record<number, { title: string; body: string; icon: string }> = {
+  1:  {
+    icon: "📌",
+    title: "RFI (Raise First In) 기초",
+    body: "아무도 레이즈하지 않았을 때 처음 레이즈하는 것이 RFI입니다. 레이트 포지션(CO·BTN)일수록 더 넓은 레인지로 오픈하세요.",
+  },
+  10: {
+    icon: "📍",
+    title: "포지션의 힘",
+    body: "레이트 포지션(CO·BTN)은 포스트플랍에서 마지막 액션 권한을 가져 정보 우위를 점합니다. 얼리 포지션보다 약 2배 넓은 레인지가 가능합니다.",
+  },
+  25: {
+    icon: "🔀",
+    title: "혼합 전략 (Mixed Strategy)",
+    body: "GTO는 같은 핸드를 항상 같은 방식으로 플레이하지 않습니다. 예측 불가능한 플레이를 위해 일정 빈도로 여러 액션을 섞는 것이 균형 전략입니다.",
+  },
+  50: {
+    icon: "💡",
+    title: "3-bet 레인지 구성",
+    body: "3-bet 레인지는 밸류 핸드(QQ+, AKs)와 블러프 핸드(A2s–A5s, suited connectors)로 구성됩니다. 밸류만 3-bet하면 상대가 쉽게 폴드해 EV를 잃습니다.",
+  },
+};
 
 const STREET_MODES: { id: StreetMode; label: string; desc: string }[] = [
   { id: "preflop", label: "프리플랍",  desc: "RFI / 3-bet 프리플랍 전용" },
@@ -380,70 +405,156 @@ function SettingsModal({
   );
 }
 
+// ─── Pure scenario builders (outside component — no closure dependencies) ─────
+
+function buildOptions(s: Settings, posIdx: number): ScenarioOptions {
+  const positions = HERO_POSITIONS_BY_TABLE_SIZE[s.tableSize] as Position[];
+  if (s.positionMode === "fixed") return { position: s.fixedPosition, stackDepth: s.stackSize };
+  if (s.positionMode === "auto") return { position: positions[posIdx % positions.length], stackDepth: s.stackSize };
+  return { stackDepth: s.stackSize };
+}
+
+function buildScenario(s: Settings, posIdx: number): Scenario {
+  const streetMode = s.streetMode;
+  if (streetMode === "preflop" || (streetMode === "all" && Math.random() < 0.5)) {
+    return generateScenario(s.difficulty, s.tableSize, "rfi", buildOptions(s, posIdx));
+  }
+  const street = streetMode === "all"
+    ? (["flop", "turn", "river"] as const)[Math.floor(Math.random() * 3)]
+    : streetMode as "flop" | "turn" | "river";
+  const isInPosition =
+    s.postFlopPosition === "late"  ? true :
+    s.postFlopPosition === "early" ? false : undefined;
+  return generatePostFlopScenario(s.difficulty, street, s.tableSize, {
+    numPlayers: s.numPlayers,
+    isInPosition,
+  });
+}
+
+// ─── Reducer ──────────────────────────────────────────────────────────────────
+
+interface StudyState {
+  settings: Settings;
+  autoPositionIdx: number;
+  scenario: Scenario;
+  phase: Phase;
+  result: EvaluationResult | null;
+  stats: { total: number; optimal: number; streak: number };
+  showRange: boolean;
+  showRaiseSizing: boolean;
+  showSettings: boolean;
+  lessonTip: { title: string; body: string; icon: string } | null;
+}
+
+type StudyAction =
+  | { type: "ACTION_TAKEN"; evaluation: EvaluationResult }
+  | { type: "NEXT_HAND" }
+  | { type: "APPLY_SETTINGS"; settings: Settings }
+  | { type: "TOGGLE_RANGE" }
+  | { type: "SET_RAISE_SIZING"; show: boolean }
+  | { type: "SET_SHOW_SETTINGS"; show: boolean }
+  | { type: "DISMISS_LESSON" };
+
+function studyReducer(state: StudyState, action: StudyAction): StudyState {
+  switch (action.type) {
+    case "ACTION_TAKEN": {
+      const { evaluation } = action;
+      const newTotal = state.stats.total + 1;
+      const lessonTip = MILESTONE_LESSONS[newTotal] ?? state.lessonTip;
+      return {
+        ...state,
+        result: evaluation,
+        phase: "feedback",
+        stats: {
+          total: newTotal,
+          optimal: state.stats.optimal + (evaluation.isOptimal ? 1 : 0),
+          streak: evaluation.isOptimal ? state.stats.streak + 1 : 0,
+        },
+        lessonTip,
+      };
+    }
+    case "NEXT_HAND": {
+      const nextIdx = state.autoPositionIdx + 1;
+      return {
+        ...state,
+        autoPositionIdx: nextIdx,
+        scenario: buildScenario(state.settings, nextIdx),
+        result: null,
+        phase: "question",
+        showRaiseSizing: false,
+        lessonTip: null, // 미닫지 않은 레슨이 다음 피드백 화면으로 넘어가지 않도록
+      };
+    }
+    case "APPLY_SETTINGS":
+      return {
+        ...state,
+        settings: action.settings,
+        autoPositionIdx: 0,
+        showSettings: false,
+        scenario: buildScenario(action.settings, 0),
+        result: null,
+        phase: "question",
+        showRaiseSizing: false,
+        lessonTip: null, // 설정 변경 시 기존 레슨 초기화
+      };
+    case "TOGGLE_RANGE":
+      return { ...state, showRange: !state.showRange };
+    case "SET_RAISE_SIZING":
+      return { ...state, showRaiseSizing: action.show };
+    case "SET_SHOW_SETTINGS":
+      return { ...state, showSettings: action.show };
+    case "DISMISS_LESSON":
+      return { ...state, lessonTip: null };
+  }
+}
+
 // ─── Main client ──────────────────────────────────────────────────────────────
 
-export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 6 }: StudyClientProps) {
-  const [settings, setSettings] = useState<Settings>({
-    tableSize: initialTableSize,
-    difficulty: initialDifficulty,
-    positionMode: "random",
-    fixedPosition: "BTN",
-    stackSize: "100bb",
-    streetMode: "preflop",
-    numPlayers: 2,
-    postFlopPosition: "random",
-  });
-  const [autoPositionIdx, setAutoPositionIdx] = useState(0);
+export function StudyClient({
+  difficulty: initialDifficulty,
+  initialTableSize = 6,
+  initialPosition,
+  initialStreetMode,
+}: StudyClientProps) {
+  const hasDeeplink = !!(initialPosition || initialStreetMode);
 
-  const [scenario, setScenario] = useState<Scenario>(() =>
-    generateScenario(initialDifficulty, initialTableSize)
-  );
-  const [phase, setPhase] = useState<Phase>("question");
-  const [result, setResult] = useState<EvaluationResult | null>(null);
-  const [stats, setStats] = useState({ total: 0, optimal: 0, streak: 0 });
-  const [showRange, setShowRange] = useState(false);
-  const [showRaiseSizing, setShowRaiseSizing] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
+  const [state, dispatch] = useReducer(studyReducer, undefined, () => {
+    const positionMode: PositionMode = initialPosition ? "fixed" : "random";
+    const fixedPosition: Position = (initialPosition as Position) || "BTN";
+    const streetMode: StreetMode = (initialStreetMode as StreetMode) || "preflop";
+    const settings: Settings = {
+      tableSize: initialTableSize,
+      difficulty: initialDifficulty,
+      positionMode,
+      fixedPosition,
+      stackSize: "100bb",
+      streetMode,
+      numPlayers: 2,
+      postFlopPosition: "random",
+    };
+    return {
+      settings,
+      autoPositionIdx: 0,
+      scenario: buildScenario(settings, 0),
+      phase: "question" as Phase,
+      result: null,
+      stats: { total: 0, optimal: 0, streak: 0 },
+      showRange: false,
+      showRaiseSizing: false,
+      showSettings: false,
+      lessonTip: null,
+    };
+  });
+
+  const { settings, scenario, phase, result, stats, showRange, showRaiseSizing, showSettings, lessonTip } = state;
 
   useEffect(() => {
     try { localStorage.setItem("gto_table_size", String(settings.tableSize)); } catch {}
   }, [settings.tableSize]);
 
-  // Build ScenarioOptions from current settings
-  function buildOptions(s: Settings, posIdx: number): ScenarioOptions {
-    const positions = HERO_POSITIONS_BY_TABLE_SIZE[s.tableSize] as Position[];
-    if (s.positionMode === "fixed") return { position: s.fixedPosition, stackDepth: s.stackSize };
-    if (s.positionMode === "auto") return { position: positions[posIdx % positions.length], stackDepth: s.stackSize };
-    return { stackDepth: s.stackSize };
-  }
-
-  function buildScenario(s: Settings, posIdx: number): Scenario {
-    const streetMode = s.streetMode;
-    if (streetMode === "preflop" || streetMode === "all" && Math.random() < 0.5) {
-      return generateScenario(s.difficulty, s.tableSize, "rfi", buildOptions(s, posIdx));
-    }
-    const street = streetMode === "all"
-      ? (["flop", "turn", "river"] as const)[Math.floor(Math.random() * 3)]
-      : streetMode as "flop" | "turn" | "river";
-    const isInPosition =
-      s.postFlopPosition === "late"  ? true :
-      s.postFlopPosition === "early" ? false : undefined;
-    return generatePostFlopScenario(s.difficulty, street, s.tableSize, {
-      numPlayers: s.numPlayers,
-      isInPosition,
-    });
-  }
-
   const handleAction = useCallback((action: Action, chosenSize?: string) => {
     const evaluation = evaluateDecision(scenario, action, chosenSize);
-    setResult(evaluation);
-    setPhase("feedback");
-    setStats((prev) => ({
-      total: prev.total + 1,
-      optimal: prev.optimal + (evaluation.isOptimal ? 1 : 0),
-      streak: evaluation.isOptimal ? prev.streak + 1 : 0,
-    }));
-
+    dispatch({ type: "ACTION_TAKEN", evaluation });
     const token = getSessionToken();
     if (token) {
       Promise.resolve().then(async () => {
@@ -455,29 +566,15 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
   }, [scenario, settings.difficulty]);
 
   const handleNext = useCallback(() => {
-    const nextIdx = autoPositionIdx + 1;
-    setAutoPositionIdx(nextIdx);
-    setScenario(buildScenario(settings, nextIdx));
-    setResult(null);
-    setPhase("question");
-    setShowRaiseSizing(false);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settings, autoPositionIdx]);
+    dispatch({ type: "NEXT_HAND" });
+  }, []);
 
   const handleConfirmSettings = useCallback((newSettings: Settings) => {
-    setSettings(newSettings);
-    setAutoPositionIdx(0);
-    setShowSettings(false);
-    setScenario(buildScenario(newSettings, 0));
-    setResult(null);
-    setPhase("question");
-    setShowRaiseSizing(false);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    dispatch({ type: "APPLY_SETTINGS", settings: newSettings });
   }, []);
 
   const accuracy = stats.total > 0 ? Math.round((stats.optimal / stats.total) * 100) : 0;
 
-  // Position mode badge for header button
   const posBadge =
     settings.positionMode === "fixed" ? ` · ${settings.fixedPosition}`
     : settings.positionMode === "auto" ? " · 순환"
@@ -500,7 +597,7 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
             </span>
             <span className="text-slate-700">|</span>
             <button
-              onClick={() => setShowSettings(true)}
+              onClick={() => dispatch({ type: "SET_SHOW_SETTINGS", show: true })}
               className="flex items-center gap-1.5 px-2.5 py-1 text-sm rounded-lg border border-slate-700 bg-slate-800/60 text-slate-300 hover:bg-slate-700 hover:text-white transition-all"
               title="게임 설정"
             >
@@ -534,13 +631,29 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
       <main className="flex-1 w-full max-w-6xl mx-auto px-6 py-8 flex flex-col md:flex-row items-center md:items-start justify-center gap-8">
 
         <div className="flex-1 flex flex-col items-center gap-6 w-full max-w-xl">
+          {/* 대시보드 연동 집중 훈련 배너 */}
+          {hasDeeplink && phase === "question" && stats.total === 0 && (
+            <div className="w-full rounded-xl border border-sky-700/60 bg-sky-900/20 px-4 py-3 flex gap-3 items-center">
+              <span className="text-xl shrink-0">🎯</span>
+              <div className="flex-1">
+                <p className="text-xs font-black text-sky-300 uppercase tracking-wider mb-0.5">대시보드 집중 훈련 모드</p>
+                <p className="text-xs text-slate-300">
+                  {initialPosition && <span className="font-bold text-white">{initialPosition} 포지션</span>}
+                  {initialPosition && initialStreetMode && <span className="text-slate-400"> · </span>}
+                  {initialStreetMode && <span className="font-bold text-white">{initialStreetMode === "preflop" ? "프리플랍" : initialStreetMode === "flop" ? "플랍" : initialStreetMode === "turn" ? "턴" : initialStreetMode === "river" ? "리버" : initialStreetMode}</span>}
+                  {" "}집중 훈련이 설정되었습니다. 설정 메뉴에서 변경할 수 있습니다.
+                </p>
+              </div>
+            </div>
+          )}
+
           {phase === "question" ? (
             <>
               {/* Range toggle — preflop only */}
               {scenario.type !== "flop" && scenario.type !== "turn" && scenario.type !== "river" && (
                 <div className="w-full flex justify-end">
                   <button
-                    onClick={() => setShowRange(!showRange)}
+                    onClick={() => dispatch({ type: "TOGGLE_RANGE" })}
                     className={`px-3 py-1.5 rounded-lg border text-xs font-bold transition-all flex items-center gap-1.5 ${
                       showRange
                         ? "bg-emerald-600 border-emerald-500 text-white shadow-md shadow-emerald-950/40"
@@ -607,7 +720,7 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
                           </Button>
                           <Button
                             variant="raise" size="xl"
-                            onClick={() => setShowRaiseSizing(true)}
+                            onClick={() => dispatch({ type: "SET_RAISE_SIZING", show: true })}
                             className="flex flex-col items-center gap-1 py-5 active:scale-95 transition-transform border border-emerald-500/20"
                           >
                             <span className="text-2xl">↑</span>
@@ -636,7 +749,7 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
                         </Button>
                         <Button
                           variant="raise" size="xl"
-                          onClick={() => setShowRaiseSizing(true)}
+                          onClick={() => dispatch({ type: "SET_RAISE_SIZING", show: true })}
                           className="flex flex-col items-center gap-1 py-5 active:scale-95 transition-transform border border-emerald-500/20"
                         >
                           <span className="text-2xl">↑</span>
@@ -650,20 +763,40 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
                     isThreeBet={scenario.type === "3bet"}
                     onConfirm={(action, size) => {
                       handleAction(action, size);
-                      setShowRaiseSizing(false);
+                      dispatch({ type: "SET_RAISE_SIZING", show: false });
                     }}
-                    onCancel={() => setShowRaiseSizing(false)}
+                    onCancel={() => dispatch({ type: "SET_RAISE_SIZING", show: false })}
                   />
                 )}
               </div>
             </>
           ) : (
             result && (
-              <FeedbackPanel
-                result={result}
-                scenario={scenario}
-                onNext={handleNext}
-              />
+              <div className="flex flex-col gap-4 w-full max-w-lg mx-auto">
+                {/* 마일스톤 레슨 배너 */}
+                {lessonTip && (
+                  <div className="rounded-xl border border-violet-700/60 bg-violet-900/20 px-4 py-3 flex gap-3 items-start animate-in fade-in slide-in-from-top-2 duration-300">
+                    <span className="text-xl shrink-0 mt-0.5">{lessonTip.icon}</span>
+                    <div className="flex-1 flex flex-col gap-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-black text-violet-300 uppercase tracking-wider">학습 포인트</span>
+                        <button
+                          onClick={() => dispatch({ type: "DISMISS_LESSON" })}
+                          className="text-slate-500 hover:text-slate-300 text-sm leading-none transition-colors"
+                          aria-label="닫기"
+                        >✕</button>
+                      </div>
+                      <p className="text-sm font-bold text-white">{lessonTip.title}</p>
+                      <p className="text-xs text-slate-300 leading-relaxed">{lessonTip.body}</p>
+                    </div>
+                  </div>
+                )}
+                <FeedbackPanel
+                  result={result}
+                  scenario={scenario}
+                  onNext={handleNext}
+                />
+              </div>
             )
           )}
         </div>
@@ -679,7 +812,8 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
         {phase === "question" && scenario.type === "rfi" && showRange && (
           <div className="w-full md:w-auto shrink-0 bg-slate-900/40 border border-slate-800/80 backdrop-blur-sm rounded-3xl p-5 md:sticky md:top-24 flex flex-col justify-center items-center shadow-lg shadow-black/10 animate-in slide-in-from-right-5 duration-300">
             {(() => {
-              const posData = (rfiRanges.positions as any)[scenario.position] || {};
+              type RfiPositions = Record<string, Record<string, Record<string, { open?: number; fold?: number }>>>;
+              const posData = (rfiRanges.positions as unknown as RfiPositions)[scenario.position] ?? {};
               const rangeData = posData[scenario.stackDepth] ?? posData["100bb"] ?? {};
               return (
                 <RangeGrid
@@ -709,7 +843,7 @@ export function StudyClient({ difficulty: initialDifficulty, initialTableSize = 
         <SettingsModal
           initial={settings}
           onConfirm={handleConfirmSettings}
-          onClose={() => setShowSettings(false)}
+          onClose={() => dispatch({ type: "SET_SHOW_SETTINGS", show: false })}
         />
       )}
     </div>

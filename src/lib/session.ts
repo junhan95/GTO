@@ -5,7 +5,8 @@ export function getSessionToken(): string {
 
   let token = localStorage.getItem(SESSION_KEY);
   if (!token) {
-    token = `anon_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const rand = crypto.getRandomValues(new Uint32Array(3));
+    token = `anon_${Array.from(rand).map(n => n.toString(36)).join("")}`;
     localStorage.setItem(SESSION_KEY, token);
   }
   return token;

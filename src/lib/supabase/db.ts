@@ -5,6 +5,21 @@ export interface PositionStat {
   optimal: number;
 }
 
+export interface ResultRecord {
+  id: string;
+  session_token: string;
+  scenario_id: string;
+  scenario_type: string;
+  position: string;
+  hand: string;
+  chosen_action: string;
+  gto_frequency: number;
+  ev_loss: number;
+  is_optimal: boolean;
+  grade: string;
+  created_at: string;
+}
+
 export interface UserStatsData {
   session_token: string;
   total_hands: number;
@@ -104,7 +119,7 @@ export async function fetchUserStats(sessionToken: string): Promise<UserStatsDat
 }
 
 // 5. 최근 로컬 퀴즈 풀이 이력 목록 조회
-export async function fetchUserResults(sessionToken: string, limit = 50): Promise<any[]> {
+export async function fetchUserResults(sessionToken: string, limit = 50): Promise<ResultRecord[]> {
   try {
     const res = await fetch(`/api/results?token=${sessionToken}&limit=${limit}`);
     if (!res.ok) throw new Error(`HTTP Error ${res.status}`);

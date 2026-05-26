@@ -4,11 +4,17 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import {
   createShuffledDeck, cardsToHandString, getPositionLabel,
-  SUIT_SYMBOLS, SUIT_COLORS, Card,
+  SUIT_SYMBOLS, SUIT_COLORS, Card, rankValue,
 } from "@/lib/poker/deck";
-import { evaluateBestHand, handStrengthNorm } from "@/lib/poker/eval";
+import { evaluateBestHand, handStrengthNorm, calculateEquity } from "@/lib/poker/eval";
 import rfiRanges from "@/data/ranges/rfi.json";
 import { RangeGrid } from "@/components/poker/RangeGrid";
+import {
+  calculateICM,
+  icmPressure as calcICMPressure,
+  PAYOUT_STRUCTURES,
+  isPushFoldSituation,
+} from "@/lib/gto/icm";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -26,6 +32,7 @@ interface Player {
 
 type Street = "preflop" | "flop" | "turn" | "river" | "showdown";
 type Phase = "setup" | "playing" | "hand_result";
+type AiDifficulty = "easy" | "medium" | "hard";
 
 interface GameState {
   phase: Phase;
@@ -70,7 +77,10 @@ const BLIND_SCHEDULE = [
   { bb: 60,  sb: 30   },  // Level 9+
 ] as const;
 
-function getBlindLevel(handNum: number) {
+function getBlindLevel(handNum: number, gameType: "cash" | "tournament") {
+  if (gameType === "cash") {
+    return { bb: 1, sb: 0.5, level: 1 };
+  }
   const idx = Math.min(Math.floor((handNum - 1) / HANDS_PER_LEVEL), BLIND_SCHEDULE.length - 1);
   return { ...BLIND_SCHEDULE[idx], level: idx + 1 };
 }
@@ -78,18 +88,30 @@ function getBlindLevel(handNum: number) {
 // ─── Setup config ─────────────────────────────────────────────────────────────
 
 interface SetupConfig {
+  gameType: "cash" | "tournament";
   numPlayers: number;
-  startStack:  number;   // bb: 25 | 50 | 100 | 200
-  ante:        number;   // bb: 0 | 0.5 | 1
-  openRaise:   number;   // bb: 2 | 2.5 | 3
+  startStack:  number;       // bb: 25 | 50 | 100 | 200
+  ante:        number;       // bb: 0 | 0.5 | 1
+  openRaise:   number;       // bb: 2 | 2.5 | 3
+  difficulty:  AiDifficulty; // easy | medium | hard
+  payoutStructure: string;   // key into PAYOUT_STRUCTURES (tournament only)
 }
 
 const DEFAULT_CONFIG: SetupConfig = {
-  numPlayers: 6,
-  startStack:  100,
-  ante:        0,
-  openRaise:   2.5,
+  gameType:        "cash",
+  numPlayers:      6,
+  startStack:      100,
+  ante:            0,
+  openRaise:       2.5,
+  difficulty:      "medium",
+  payoutStructure: "sng-6",
 };
+
+const PAYOUT_STRUCTURE_OPTIONS = [
+  { value: "sng-6",           label: "SNG — 3인 지급",   desc: "50% / 30% / 20%" },
+  { value: "mtt",             label: "MTT — 다인 지급",   desc: "30% ~ 2% (9자리)" },
+  { value: "winner-take-all", label: "위너 테이크 올",     desc: "1위 100%" },
+] as const;
 
 const STACK_OPTIONS  = [25, 50, 100, 200] as const;
 const ANTE_OPTIONS   = [
@@ -102,6 +124,12 @@ const RAISE_OPTIONS  = [
   { value: 2.5, label: "2.5bb (표준)" },
   { value: 3,   label: "3bb (라지)" },
 ] as const;
+
+const AI_DIFFICULTY_OPTIONS: { value: AiDifficulty; label: string; desc: string }[] = [
+  { value: "easy",   label: "쉬움",   desc: "실수 많음 · 블러프 없음" },
+  { value: "medium", label: "보통",   desc: "GTO 기반 · 가끔 블러프" },
+  { value: "hard",   label: "어려움", desc: "공격적 블러프 포함" },
+];
 
 const AI_NAMES = ["Alex", "Sam", "Jordan", "Casey", "Morgan", "Riley", "Taylor", "Drew"];
 
@@ -124,6 +152,95 @@ function buildPlayers(n: number, dealerIdx: number, startStack: number): Player[
   });
 }
 
+function getPostflopHintInfo(heroCards: [Card, Card], community: Card[], activeOpponentsCount: number) {
+  const currentHand = evaluateBestHand(heroCards, community);
+  const equity = calculateEquity(heroCards, community, activeOpponentsCount, 300);
+
+  // Outs 및 드로우 판별
+  const allCards = [...heroCards, ...community];
+  
+  // 1. 플러시 드로우 판별 (동일 문양 4장)
+  const suitsCount: Record<string, number> = {};
+  for (const c of allCards) {
+    suitsCount[c.suit] = (suitsCount[c.suit] || 0) + 1;
+  }
+  let hasFlushDraw = false;
+  for (const [, count] of Object.entries(suitsCount)) {
+    if (count === 4) {
+      hasFlushDraw = true;
+    }
+  }
+
+  // 2. 스트레이트 드로우 판별 (OESD / Gutshot)
+  const uniqueVals = Array.from(new Set(allCards.map(c => rankValue(c.rank)))).sort((a, b) => a - b);
+  if (uniqueVals.includes(14)) {
+    uniqueVals.unshift(1);
+  }
+
+  let hasOesd = false;
+  let hasGutshot = false;
+
+  const outsForStraight = new Set<number>();
+  for (let r = 2; r <= 14; r++) {
+    const testVals = Array.from(new Set([...uniqueVals, r === 14 ? 1 : r, r])).sort((a, b) => a - b);
+    let isStraight = false;
+    for (let i = 0; i <= testVals.length - 5; i++) {
+      if (testVals[i + 4] - testVals[i] === 4) {
+        isStraight = true;
+        break;
+      }
+    }
+    if (isStraight && !uniqueVals.includes(r)) {
+      outsForStraight.add(r);
+    }
+  }
+
+  const straightOutsCount = outsForStraight.size;
+  if (straightOutsCount >= 8) {
+    hasOesd = true;
+  } else if (straightOutsCount >= 4) {
+    hasGutshot = true;
+  }
+
+  const hints: string[] = [];
+  if (currentHand.rank >= 2) {
+    hints.push("✨ 매우 강한 핸드(투페어 이상)입니다! 큰 베팅이나 레이즈로 밸류를 획득하기 적합한 시점입니다.");
+  } else if (currentHand.rank === 1) {
+    const commVals = community.map(c => rankValue(c.rank));
+    const maxCommVal = commVals.length > 0 ? Math.max(...commVals) : 0;
+    const heroVals = heroCards.map(c => rankValue(c.rank));
+    const isPocketPair = heroCards[0].rank === heroCards[1].rank;
+    
+    if (isPocketPair && heroVals[0] > maxCommVal) {
+      hints.push("💪 오버페어(Overpair): 보드의 모든 커뮤니티 카드보다 높은 포켓페어로, 상대의 원페어 라인을 이길 가능성이 매우 높습니다.");
+    } else if (!isPocketPair && heroVals.includes(maxCommVal)) {
+      hints.push("👍 탑페어(Top Pair): 보드의 가장 높은 카드와 매칭된 페어로, 여전히 상당한 밸류 및 쇼다운 가치를 지니고 있습니다.");
+    } else {
+      hints.push("👌 미들/언더페어(Middle/Under Pair): 세컨드 페어 이하입니다. 상대의 탑페어 이상에 조심하며 저렴하게 쇼다운을 보거나 폴드를 고민해야 할 수 있습니다.");
+    }
+  } else {
+    hints.push("⚠️ 현재 하이카드(노페어) 상태입니다. 블러프로 상대를 폴드시킬 계획이 없거나 강한 드로우 아웃츠가 없다면 체크/폴드를 권장합니다.");
+  }
+
+  const drawOuts: { name: string; count: number; desc: string }[] = [];
+  if (hasFlushDraw) {
+    drawOuts.push({ name: "플러시 드로우", count: 9, desc: "같은 문양 1장만 더 뜨면 강력한 플러시 완성! (턴 기준 리버 확률 약 20%)" });
+  }
+  if (hasOesd) {
+    drawOuts.push({ name: "양방 스트레이트 드로우 (OESD)", count: 8, desc: "양방향으로 열린 연속 4장입니다. (턴 기준 리버 확률 약 17%)" });
+  } else if (hasGutshot) {
+    drawOuts.push({ name: "빵꾸 스트레이트 드로우 (Gutshot)", count: 4, desc: "내부의 카드 1장이 빠진 형태입니다. 확률이 낮으니 팟 오즈를 잘 보세요." });
+  }
+
+  return {
+    currentHandName: currentHand.name,
+    equity: equity * 100,
+    hints,
+    drawOuts,
+    totalOuts: (hasFlushDraw ? 9 : 0) + straightOutsCount
+  };
+}
+
 function rfiLookup(position: string, hand: string): number {
   const pos = GTO_POSITIONS.has(position) ? position : "UTG";
   const posData = (rfiRanges.positions as Record<string, Record<string, Record<string, { open: number }>>>)[pos];
@@ -136,24 +253,40 @@ function aiPreflopDecide(
   currentBet: number,
   bigBlindBet: number,
   openRaise: number,
-  pot: number,
+  _pot: number,
+  difficulty: AiDifficulty,
+  icmPressureVal = 0,
 ): { action: "fold" | "call" | "raise"; amount: number } {
   if (!player.holeCards) return { action: "fold", amount: 0 };
   const hand = cardsToHandString(player.holeCards[0], player.holeCards[1]);
   const facingRaise = currentBet > bigBlindBet + 0.01;
   const rh = (x: number) => Math.round(x * 2) / 2;
 
+  // ICM pressure tightens opening range: at full bubble pressure, 30% tighter
+  const icmTightness = 1 - icmPressureVal * 0.30;
+  const diffFactor = (difficulty === "easy" ? 0.85 : 1.0) * icmTightness;
+
+  // Push-fold: at ≤15bb stack in tournament, shove-or-fold regardless of normal raise logic
+  const isPushFold = isPushFoldSituation(player.chips + player.bet, bigBlindBet);
+
   if (!facingRaise) {
     if (player.position === "BB" && Math.abs(currentBet - bigBlindBet) < 0.01) {
-      const openFreq = rfiLookup("BB", hand);
-      if (openFreq > 0.6 && Math.random() < 0.25) return { action: "raise", amount: openRaise };
+      const openFreq = rfiLookup("BB", hand) * diffFactor;
+      if (openFreq > 0.6 && Math.random() < 0.25) {
+        const raiseAmt = isPushFold ? player.chips + player.bet : openRaise;
+        return { action: "raise", amount: raiseAmt };
+      }
       return { action: "call", amount: 0 };
     }
-    const openFreq = rfiLookup(player.position, hand);
-    if (Math.random() < openFreq) return { action: "raise", amount: openRaise };
+    const openFreq = rfiLookup(player.position, hand) * diffFactor;
+    if (Math.random() < openFreq) {
+      // Push-fold: shove when ≤15bb (e.g. deep tournament, short stack)
+      const raiseAmt = isPushFold ? player.chips + player.bet : openRaise;
+      return { action: "raise", amount: raiseAmt };
+    }
     return { action: "fold", amount: 0 };
   } else {
-    const openFreq = rfiLookup(player.position, hand);
+    const openFreq = rfiLookup(player.position, hand) * diffFactor;
     // betLevel approximates how many raises deep we are:
     //   ~1 = facing open, ~3 = facing 3-bet, ~7 = facing 4-bet, ~16 = facing 5-bet+
     const betLevel = currentBet / openRaise;
@@ -166,8 +299,14 @@ function aiPreflopDecide(
     };
 
     if (betLevel < 2.5) {
-      // Facing open → can 3-bet with wide range (top ~5% of position range)
+      // Facing open → value 3-bet with top ~5% of position range
       if (openFreq >= 0.95) return makeRaise();
+      // Medium/Hard: 3-bet bluff with suited aces and connectors
+      if (difficulty !== "easy") {
+        const bluffFreq = difficulty === "hard" ? 0.35 : 0.20;
+        const bluffHands = new Set(["A2s","A3s","A4s","A5s","76s","65s"]);
+        if (bluffHands.has(hand) && Math.random() < bluffFreq) return makeRaise();
+      }
       if (openFreq >= 0.55) return { action: "call", amount: 0 };
       return { action: "fold", amount: 0 };
     } else if (betLevel < 6) {
@@ -210,30 +349,44 @@ function aiPostflopDecide(
   pot: number,
   street: Street,
   bigBlind: number,
+  difficulty: AiDifficulty,
+  icmPressureVal = 0,
 ): { action: "fold" | "check" | "call" | "raise"; amount: number } {
   if (!player.holeCards) return { action: "fold", amount: 0 };
   const result = evaluateBestHand(player.holeCards, community);
   const strength = handStrengthNorm(result);
-  const rh = (x: number) => Math.max(bigBlind, Math.round(x * 2) / 2);
+  const maxStack = player.chips + player.bet;
+  const rh = (x: number) => Math.min(maxStack, Math.max(bigBlind, Math.round(x * 2) / 2));
 
-  // Tighten thresholds on later streets to prevent triple-barrels with underpairs/air
-  // handStrengthNorm: pair=0.125, two-pair=0.25, trips=0.375, straight=0.5, flush=0.625, fh=0.75
-  // Flop: pair is enough to c-bet or call
-  // Turn: require two pair+ to continue betting; fold pair to a bet
-  // River: same as turn — two pair+ to bet or call
+  // ICM tightening: raise thresholds near bubble to prevent spewing chips
+  const icmAdj = icmPressureVal * 0.15;
+
   const isTurnOrLater = street === "turn" || street === "river";
-  const betThreshold  = isTurnOrLater ? 0.25 : 0.125;  // turn/river: two pair+; flop: pair+
-  const callThreshold = isTurnOrLater ? 0.25 : 0.125;
+  const betThreshold  = (isTurnOrLater ? 0.25 : 0.125) + icmAdj;
+  const callThreshold = (isTurnOrLater ? 0.25 : 0.125) + icmAdj;
 
   if (currentBet === 0) {
-    if (strength >= 0.625) return { action: "raise", amount: rh(pot) };           // flush+: pot
+    if (strength >= 0.625) return { action: "raise", amount: rh(pot) };            // flush+: pot
     if (strength >= 0.375) return { action: "raise", amount: rh(pot * 2 / 3) };   // trips/straight: 2/3 pot
     if (strength >= 0.25)  return { action: "raise", amount: rh(pot / 2) };       // two pair: 1/2 pot
-    if (strength >= betThreshold) return { action: "raise", amount: rh(pot / 3) }; // pair (flop only): 1/3 pot
+    if (strength >= betThreshold) return { action: "raise", amount: rh(pot / 3) }; // pair+: 1/3 pot
+    // Medium/Hard: semi-bluff / air bluff on the flop
+    if (difficulty !== "easy" && street === "flop") {
+      const bluffFreq = difficulty === "hard" ? 0.30 : 0.18;
+      if (Math.random() < bluffFreq) return { action: "raise", amount: rh(pot * 0.5) };
+    }
     return { action: "check", amount: 0 };
   } else {
+    // Check-raise: medium/hard AI with strong hand occasionally check-raises
+    // (currentBet > 0 here means a prior player has bet — not AI check-then-facing-bet)
+    if (difficulty !== "easy" && strength >= 0.50) {
+      const xrFreq = difficulty === "hard" ? 0.35 : 0.20;
+      if (Math.random() < xrFreq) {
+        return { action: "raise", amount: rh(pot + currentBet * 2) };
+      }
+    }
     if (strength >= 0.25) return { action: "call", amount: 0 };                   // two pair+: always call
-    if (strength >= callThreshold && Math.random() > 0.4) return { action: "call", amount: 0 }; // pair (flop): 60%
+    if (strength >= callThreshold && Math.random() > 0.4) return { action: "call", amount: 0 }; // pair: 60%
     return { action: "fold", amount: 0 };
   }
 }
@@ -260,9 +413,6 @@ function buildPostflopQueue(players: Player[], dealerIdx: number): number[] {
   return queue;
 }
 
-function activePlayers(players: Player[]) {
-  return players.filter(p => !p.folded);
-}
 
 function fmtCard(c: Card): string {
   return `${c.rank}${SUIT_SYMBOLS[c.suit]}`;
@@ -454,21 +604,41 @@ function CardBack({ small }: { small?: boolean }) {
   );
 }
 
+function getPositionColorClass(pos: string): string {
+  const cleanPos = pos.toUpperCase().trim();
+  if (cleanPos.startsWith("UTG") || cleanPos === "LJ") {
+    return "text-orange-400 drop-shadow-[0_1px_2px_rgba(251,146,60,0.3)]"; // Early Position
+  }
+  if (cleanPos === "HJ" || cleanPos.startsWith("MP")) {
+    return "text-amber-300 drop-shadow-[0_1px_2px_rgba(252,211,77,0.3)]"; // Middle Position
+  }
+  if (cleanPos === "CO" || cleanPos === "BTN") {
+    return "text-emerald-400 drop-shadow-[0_1px_2px_rgba(52,211,153,0.3)]"; // Late Position
+  }
+  if (cleanPos === "SB" || cleanPos === "BB") {
+    return "text-sky-400 drop-shadow-[0_1px_2px_rgba(56,189,248,0.3)]"; // Blinds
+  }
+  return "text-slate-200";
+}
+
 // ─── Seat display ─────────────────────────────────────────────────────────────
 
-function SeatBadge({ player, isActive, pot, showCards, isWinner }: { player: Player; isActive: boolean; pot: number; showCards?: boolean; isWinner?: boolean }) {
+function SeatBadge({ player, isActive, showCards, isWinner, street, isPeeking }: { player: Player; isActive: boolean; pot?: number; showCards?: boolean; isWinner?: boolean; street?: Street; isPeeking?: boolean }) {
   const actionColor =
     player.lastAction === "raise" || player.lastAction === "3bet" ? "text-emerald-400"
     : player.lastAction === "fold" ? "text-red-400"
     : player.lastAction === "call" || player.lastAction === "check" ? "text-blue-400"
     : "text-slate-400";
 
+  // Hero cards visible: preflop always, postflop only when peeking, showdown always
+  const heroCanSee = player.isHero && (street === "preflop" || isPeeking);
+
   return (
     <div className={`flex flex-col items-center gap-1 transition-all ${player.folded ? "opacity-40" : ""}`}>
       {/* Cards */}
       <div className="flex gap-0.5">
         {player.holeCards ? (
-          player.isHero || showCards || (player.folded === false && player.lastAction === "showdown") ? (
+          heroCanSee || showCards || (player.folded === false && player.lastAction === "showdown") ? (
             <>
               <CardFace card={player.holeCards[0]} small />
               <CardFace card={player.holeCards[1]} small />
@@ -501,7 +671,7 @@ function SeatBadge({ player, isActive, pot, showCards, isWinner }: { player: Pla
       </div>
       {/* Position + chips */}
       <div className="flex flex-col items-center gap-0.5">
-        <span className="text-xs font-black text-slate-200 tracking-widest">{player.position}</span>
+        <span className={`text-xs font-black tracking-widest ${getPositionColorClass(player.position)}`}>{player.position}</span>
         <span className="text-[11px] font-bold text-white">{player.chips.toFixed(1)}bb</span>
         {player.bet > 0 && (
           <span className="text-[10px] text-amber-400 font-bold">bet: {player.bet.toFixed(1)}</span>
@@ -553,6 +723,9 @@ export function AIGameClient() {
   const [showRaisePanel, setShowRaisePanel] = useState(false);
   const [gameOver, setGameOver] = useState<"win" | "loss" | null>(null);
   const [showRangeModal, setShowRangeModal] = useState(false);
+  const [showPostflopModal, setShowPostflopModal] = useState(false);
+  const [showPeekCards, setShowPeekCards] = useState(false);
+  const [showIcmModal, setShowIcmModal] = useState(false);
 
   // ── Game initialization ───────────────────────────────────────────────────
 
@@ -564,7 +737,7 @@ export function AIGameClient() {
   ) => {
     const n = cfg.numPlayers;
     const deck = createShuffledDeck();
-    const { bb: bigBlind, sb: smallBlind, level: blindLevel } = getBlindLevel(handNum);
+    const { bb: bigBlind, sb: smallBlind, level: blindLevel } = getBlindLevel(handNum, cfg.gameType);
 
     const newPlayers = players.map(p => ({
       ...p,
@@ -597,7 +770,7 @@ export function AIGameClient() {
     const initLog = [`핸드 #${handNum} 시작 — 딜러: ${dealerPos}${dealerSuffix}`];
 
     // Blind up notification
-    const isBlindUp = handNum > 1 && (handNum - 1) % HANDS_PER_LEVEL === 0;
+    const isBlindUp = cfg.gameType === "tournament" && handNum > 1 && (handNum - 1) % HANDS_PER_LEVEL === 0;
     if (isBlindUp) {
       initLog.push(`---BLIND UP Lv.${blindLevel}: ${smallBlind}/${bigBlind}---`);
       setBlindUpNotif(`BLIND UP!  Lv.${blindLevel}  SB ${smallBlind} / BB ${bigBlind}`);
@@ -828,16 +1001,30 @@ export function AIGameClient() {
     const actor = state.players[actorId];
     if (!actor || actor.isHero || actor.folded) return;
 
+    // Compute ICM pressure once per AI decision (tournament mode only)
+    const isTournament = state.config.gameType === "tournament";
+    const icmPressureVal = isTournament
+      ? calcICMPressure({
+          stacks: state.players.map(p => Math.max(0, p.chips)),
+          payouts: PAYOUT_STRUCTURES[state.config.payoutStructure] ?? PAYOUT_STRUCTURES["sng-6"],
+        })
+      : 0;
+
     const timer = setTimeout(() => {
       const s = stateRef.current;
 
       let decision: { action: "fold" | "check" | "call" | "raise"; amount: number };
       if (s.street === "preflop") {
-        // Pass dynamic bigBlind (not constant) and actual openRaise in chips (multiplier × BB)
-        const pd = aiPreflopDecide(actor, s.currentBet, s.bigBlind, s.config.openRaise * s.bigBlind, s.pot);
+        const pd = aiPreflopDecide(
+          actor, s.currentBet, s.bigBlind, s.config.openRaise * s.bigBlind,
+          s.pot, s.config.difficulty, icmPressureVal,
+        );
         decision = { action: pd.action === "raise" ? "raise" : pd.action, amount: pd.amount };
       } else {
-        decision = aiPostflopDecide(actor, s.community, s.currentBet, s.pot, s.street, s.bigBlind);
+        decision = aiPostflopDecide(
+          actor, s.community, s.currentBet, s.pot,
+          s.street, s.bigBlind, s.config.difficulty, icmPressureVal,
+        );
       }
 
       if (decision.action === "raise") {
@@ -1032,6 +1219,26 @@ export function AIGameClient() {
             {/* Settings card */}
             <div className="flex flex-col gap-5 p-5 bg-slate-900 border border-slate-700 rounded-2xl">
 
+              {/* 게임 유형 */}
+              <div className="flex flex-col gap-2">
+                <div className="flex justify-between items-center">
+                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">게임 모드</span>
+                  <span className="text-emerald-400 text-xs font-bold">
+                    {cfg.gameType === "cash" ? "캐쉬게임 (블라인드 고정)" : "토너먼트 (자동 블라인드 업)"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button onClick={() => setConfig(c => ({ ...c, gameType: "cash" }))} className={optBtn(cfg.gameType === "cash")}>
+                    💵 캐쉬게임
+                  </button>
+                  <button onClick={() => setConfig(c => ({ ...c, gameType: "tournament" }))} className={optBtn(cfg.gameType === "tournament")}>
+                    🏆 토너먼트
+                  </button>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-800" />
+
               {/* 플레이어 수 */}
               <div className="flex flex-col gap-2">
                 <div className="flex justify-between items-center">
@@ -1100,14 +1307,72 @@ export function AIGameClient() {
                 </div>
               </div>
 
+              <div className="border-t border-slate-800" />
+
+              {/* AI 난이도 */}
+              <div className="flex flex-col gap-2">
+                <div className="flex justify-between items-center">
+                  <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">AI 난이도</span>
+                  <span className="text-rose-400 text-xs font-bold">
+                    {AI_DIFFICULTY_OPTIONS.find(o => o.value === cfg.difficulty)?.label}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {AI_DIFFICULTY_OPTIONS.map(opt => (
+                    <button key={opt.value} onClick={() => setConfig(c => ({ ...c, difficulty: opt.value }))} className={optBtn(cfg.difficulty === opt.value)}>
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-xs text-slate-500 text-center">
+                  {AI_DIFFICULTY_OPTIONS.find(o => o.value === cfg.difficulty)?.desc}
+                </p>
+              </div>
+
+              {/* 상금 구조 (토너먼트 전용) */}
+              {cfg.gameType === "tournament" && (
+                <>
+                  <div className="border-t border-slate-800" />
+                  <div className="flex flex-col gap-2">
+                    <div className="flex justify-between items-center">
+                      <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">상금 구조</span>
+                      <span className="text-purple-400 text-xs font-bold">
+                        {PAYOUT_STRUCTURE_OPTIONS.find(o => o.value === cfg.payoutStructure)?.desc ?? ""}
+                      </span>
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      {PAYOUT_STRUCTURE_OPTIONS.map(opt => (
+                        <button
+                          key={opt.value}
+                          onClick={() => setConfig(c => ({ ...c, payoutStructure: opt.value }))}
+                          className={`text-left px-3 py-2 rounded-lg border text-xs font-semibold transition-colors ${
+                            cfg.payoutStructure === opt.value
+                              ? "bg-purple-900/50 border-purple-500 text-purple-200"
+                              : "bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700"
+                          }`}
+                        >
+                          <span className="font-bold">{opt.label}</span>
+                          <span className="ml-2 text-slate-400">{opt.desc}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+
               {/* Summary */}
               <div className="rounded-xl bg-slate-800/60 border border-slate-700/50 px-4 py-3 flex flex-wrap gap-x-4 gap-y-1">
                 {[
+                  { label: "모드",     val: cfg.gameType === "cash" ? "캐쉬게임" : "토너먼트" },
                   { label: "플레이어", val: `${cfg.numPlayers}인` },
                   { label: "스택",     val: `${cfg.startStack}bb` },
-                  { label: "블라인드", val: "0.5bb / 1bb" },
+                  { label: "블라인드", val: cfg.gameType === "cash" ? "0.5bb / 1bb (고정)" : "0.5bb / 1bb (Lv.1)" },
                   { label: "앤티",     val: cfg.ante === 0 ? "없음" : `${cfg.ante}bb (BB)` },
                   { label: "오픈",     val: `${cfg.openRaise}bb` },
+                  { label: "AI",       val: AI_DIFFICULTY_OPTIONS.find(o => o.value === cfg.difficulty)?.label ?? "" },
+                  ...(cfg.gameType === "tournament"
+                    ? [{ label: "상금", val: PAYOUT_STRUCTURE_OPTIONS.find(o => o.value === cfg.payoutStructure)?.label ?? "" }]
+                    : []),
                 ].map(({ label, val }) => (
                   <span key={label} className="text-xs text-slate-500">
                     {label}: <span className="text-slate-200 font-bold">{val}</span>
@@ -1221,6 +1486,31 @@ export function AIGameClient() {
             }`}>{streetLabel[state.street]}</span>
             <span className="text-xs text-slate-400">팟: <span className="text-white font-bold">{displayPot.toFixed(1)}</span></span>
             {hero && <span className="text-xs text-slate-400">내 스택: <span className="text-emerald-400 font-bold">{hero.chips.toFixed(1)}</span></span>}
+            {/* ICM 아이콘 버튼 — 토너먼트 모드 전용. 클릭 시 ICM 상세 모달 오픈 */}
+            {state.config.gameType === "tournament" && (() => {
+              const payouts  = PAYOUT_STRUCTURES[state.config.payoutStructure] ?? PAYOUT_STRUCTURES["sng-6"];
+              const stacks   = state.players.map(p => Math.max(0, p.chips));
+              const pressure = calcICMPressure({ stacks, payouts });
+              return (
+                <button
+                  onClick={() => setShowIcmModal(true)}
+                  title="ICM 상황 분석 보기"
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[11px] font-bold transition-colors ${
+                    pressure >= 0.5
+                      ? "bg-rose-900/40 border-rose-700 text-rose-300 hover:bg-rose-900/70"
+                      : pressure >= 0.25
+                      ? "bg-amber-900/40 border-amber-700 text-amber-300 hover:bg-amber-900/70"
+                      : "bg-purple-900/30 border-purple-700/60 text-purple-400 hover:bg-purple-900/50"
+                  }`}
+                >
+                  <span>Σ</span>
+                  <span>ICM</span>
+                  {pressure >= 0.25 && (
+                    <span className="font-black">{pressure >= 0.5 ? "!" : "↑"}</span>
+                  )}
+                </button>
+              );
+            })()}
           </div>
         </div>
       </header>
@@ -1256,7 +1546,7 @@ export function AIGameClient() {
                   className="absolute transform -translate-x-1/2 -translate-y-1/2"
                   style={{ left: `${x}%`, top: `${y}%` }}
                 >
-                  <SeatBadge player={player} isActive={isActive} pot={state.pot} showCards={state.phase === "hand_result" && !player.folded} isWinner={state.phase === "hand_result" && winnerIds.has(player.id)} />
+                  <SeatBadge player={player} isActive={isActive} pot={state.pot} showCards={state.phase === "hand_result" && !player.folded} isWinner={state.phase === "hand_result" && winnerIds.has(player.id)} street={state.street} isPeeking={showPeekCards} />
                 </div>
               );
             })}
@@ -1280,22 +1570,67 @@ export function AIGameClient() {
           {/* Hero cards (large) */}
           {hero && !hero.folded && hero.holeCards && (
             <div className="flex flex-col items-center gap-2">
-              <span className="text-xs text-slate-400">나의 핸드 ({hero.position})</span>
-              <div className="relative inline-flex gap-3">
-                <CardFace card={hero.holeCards[0]} />
-                <CardFace card={hero.holeCards[1]} />
+              <span className="text-xs text-slate-400">
+                나의 핸드 ({hero.position})
+                {state.street !== "preflop" && state.street !== "showdown" && !showPeekCards && (
+                  <span className="ml-1 text-slate-500">— 클릭하여 확인</span>
+                )}
+              </span>
+              <div
+                className="relative inline-flex gap-3 select-none"
+                onMouseDown={() => {
+                  if (state.street !== "preflop" && state.street !== "showdown") {
+                    setShowPeekCards(true);
+                    const close = () => { setShowPeekCards(false); window.removeEventListener("mouseup", close); };
+                    window.addEventListener("mouseup", close);
+                  }
+                }}
+                onTouchStart={() => {
+                  if (state.street !== "preflop" && state.street !== "showdown") setShowPeekCards(true);
+                }}
+                onTouchEnd={() => setShowPeekCards(false)}
+                onTouchCancel={() => setShowPeekCards(false)}
+                style={state.street !== "preflop" && state.street !== "showdown" && !showPeekCards ? { cursor: "pointer" } : undefined}
+              >
+                {state.street === "preflop" || state.street === "showdown" || showPeekCards ? (
+                  <>
+                    <CardFace card={hero.holeCards[0]} />
+                    <CardFace card={hero.holeCards[1]} />
+                  </>
+                ) : (
+                  <>
+                    <CardBack />
+                    <CardBack />
+                  </>
+                )}
                 {state.street === "preflop" && (
                   <button
-                    onMouseDown={() => {
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
                       setShowRangeModal(true);
                       const close = () => { setShowRangeModal(false); window.removeEventListener("mouseup", close); };
                       window.addEventListener("mouseup", close);
                     }}
-                    onTouchStart={() => setShowRangeModal(true)}
+                    onTouchStart={(e) => { e.stopPropagation(); setShowRangeModal(true); }}
                     onTouchEnd={() => setShowRangeModal(false)}
                     onTouchCancel={() => setShowRangeModal(false)}
                     title="프리플랍 핸드 레인지 보기"
                     className="absolute -top-2 -right-10 w-5 h-5 rounded-full border border-slate-500 bg-slate-800/90 hover:bg-slate-700 hover:border-slate-400 text-slate-300 hover:text-white font-black text-[11px] flex items-center justify-center shadow select-none"
+                  >?</button>
+                )}
+                {state.street !== "preflop" && state.street !== "showdown" && (
+                  <button
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      setShowPostflopModal(true);
+                      const close = () => { setShowPostflopModal(false); window.removeEventListener("mouseup", close); };
+                      window.addEventListener("mouseup", close);
+                    }}
+                    onTouchStart={(e) => { e.stopPropagation(); setShowPostflopModal(true); }}
+                    onTouchEnd={() => setShowPostflopModal(false)}
+                    onTouchCancel={() => setShowPostflopModal(false)}
+                    title="포스트플랍 핸드 분석 보기"
+                    className="absolute -top-2 -right-10 w-5 h-5 rounded-full border border-violet-500 bg-violet-950/90 hover:bg-violet-900 hover:border-violet-400 text-violet-300 hover:text-white font-black text-[11px] flex items-center justify-center shadow select-none animate-pulse"
                   >?</button>
                 )}
               </div>
@@ -1319,6 +1654,182 @@ export function AIGameClient() {
                     </p>
                   </div>
                   <RangeGrid rangeData={rangeData} highlightHand={heroHand} />
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Postflop GTO Analysis Modal */}
+          {showPostflopModal && hero?.holeCards && (() => {
+            const activeOpponents = state.players.filter(p => !p.folded && !p.isHero).length;
+            const hintInfo = getPostflopHintInfo(hero.holeCards, state.community, activeOpponents);
+            return (
+              <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 pointer-events-none animate-fadeIn">
+                <div className="bg-slate-900 border border-violet-850 rounded-2xl p-5 w-full max-w-sm shadow-2xl flex flex-col gap-4">
+                  <div className="flex flex-col gap-0.5 border-b border-slate-800 pb-3">
+                    <p className="text-sm font-black text-violet-300">💡 포스트플랍 GTO 분석 힌트</p>
+                    <p className="text-xs text-slate-400">
+                      내 현재 포지션: <span className="text-white font-bold">{hero.position}</span>
+                    </p>
+                  </div>
+                  
+                  {/* 에퀴티 카드 */}
+                  <div className="bg-violet-950/40 border border-violet-850 rounded-xl p-3 flex flex-col gap-1 items-center justify-center">
+                    <span className="text-xs text-violet-400 font-bold">상대 에퀴티 (몬테카를로)</span>
+                    <span className="text-3xl font-black text-white tracking-tight">{hintInfo.equity.toFixed(1)}%</span>
+                    <span className="text-[10px] text-slate-500 text-center leading-normal">상대의 랜덤 범위 대비 예상 승률 (활성 상대 {activeOpponents}명)</span>
+                  </div>
+
+                  {/* 핸드 파워 */}
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs text-slate-400 font-bold">현재 메이드 조합</span>
+                    <p className="text-sm font-bold text-amber-300">{hintInfo.currentHandName}</p>
+                  </div>
+
+                  {/* 아웃츠 및 드로우 */}
+                  <div className="flex flex-col gap-1">
+                    <span className="text-xs text-slate-400 font-bold">드로우 및 아웃츠</span>
+                    {hintInfo.drawOuts.length > 0 ? (
+                      <div className="flex flex-col gap-1.5 mt-1">
+                        {hintInfo.drawOuts.map((draw, idx) => (
+                          <div key={idx} className="bg-slate-800/40 border border-slate-700/30 rounded-lg p-2 flex flex-col gap-0.5">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-bold text-emerald-400">{draw.name}</span>
+                              <span className="font-black text-emerald-300">{draw.count} 아웃츠</span>
+                            </div>
+                            <span className="text-[10px] text-slate-400">{draw.desc}</span>
+                          </div>
+                        ))}
+                        <p className="text-[10px] text-emerald-500/80 font-bold mt-0.5">※ 총 아웃츠 합계: {hintInfo.totalOuts}개</p>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-slate-500 italic mt-0.5">현재 진행 중인 유효한 메이저 드로우가 없습니다.</p>
+                    )}
+                  </div>
+
+                  {/* 플레이 팁 */}
+                  <div className="flex flex-col gap-1.5 border-t border-slate-800 pt-3">
+                    <span className="text-xs text-slate-400 font-bold">GTO 추천 가이드</span>
+                    {hintInfo.hints.map((hint, idx) => (
+                      <p key={idx} className="text-xs text-slate-300 leading-relaxed">{hint}</p>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* ICM 상세 모달 — 토너먼트 모드 전용 */}
+          {showIcmModal && state.config.gameType === "tournament" && (() => {
+            const payouts  = PAYOUT_STRUCTURES[state.config.payoutStructure] ?? PAYOUT_STRUCTURES["sng-6"];
+            const stacks   = state.players.map(p => Math.max(0, p.chips));
+            const icmEvs   = calculateICM({ stacks, payouts });
+            const pressure = calcICMPressure({ stacks, payouts });
+            const pressLabel = pressure >= 0.5 ? "버블 위기" : pressure >= 0.25 ? "ICM 압박" : "안정";
+            const pressColor = pressure >= 0.5
+              ? "text-rose-400 border-rose-700 bg-rose-900/30"
+              : pressure >= 0.25
+              ? "text-amber-400 border-amber-700 bg-amber-900/30"
+              : "text-emerald-400 border-emerald-800 bg-emerald-900/20";
+            const pressDesc = pressure >= 0.5
+              ? "버블 상황입니다. 한 명만 탈락하면 모두 상금권 진입. 올인 콜을 극도로 자제하세요."
+              : pressure >= 0.25
+              ? "ICM 압박이 있습니다. 칩EV보다 상금EV를 우선해 마지널 스팟을 폴드하세요."
+              : "스택이 안정적입니다. 칩EV에 가깝게 플레이해도 됩니다.";
+            // 지급 구조 요약 (최대 3자리)
+            const payoutSummary = payouts.slice(0, 3).map((p, i) => `${i + 1}위 ${(p * 100).toFixed(0)}%`).join(" / ");
+            return (
+              <div
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+                onClick={() => setShowIcmModal(false)}
+              >
+                <div
+                  className="bg-slate-900 border border-slate-700 rounded-2xl p-5 w-full max-w-sm shadow-2xl flex flex-col gap-4"
+                  onClick={e => e.stopPropagation()}
+                >
+                  {/* 헤더 */}
+                  <div className="flex items-center justify-between">
+                    <div className="flex flex-col gap-0.5">
+                      <p className="text-sm font-black text-white">Σ ICM 상황 분석</p>
+                      <p className="text-xs text-slate-500">상금 구조: {payoutSummary}</p>
+                    </div>
+                    <button
+                      onClick={() => setShowIcmModal(false)}
+                      className="text-slate-500 hover:text-white text-lg font-bold w-7 h-7 flex items-center justify-center rounded-lg hover:bg-slate-800"
+                    >✕</button>
+                  </div>
+
+                  {/* 압박 레벨 */}
+                  <div className={`flex items-center justify-between px-3 py-2 rounded-xl border ${pressColor}`}>
+                    <div className="flex flex-col gap-0.5">
+                      <span className="text-xs font-black">{pressLabel}</span>
+                      <span className="text-[10px] text-slate-400 leading-relaxed">{pressDesc}</span>
+                    </div>
+                    <span className="text-2xl font-black shrink-0">{(pressure * 100).toFixed(0)}%</span>
+                  </div>
+
+                  {/* 플레이어별 ICM EV */}
+                  <div className="flex flex-col gap-1.5">
+                    <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">플레이어별 상금 지분</span>
+                    <div className="flex flex-col gap-1">
+                      {state.players.map((player, idx) => {
+                        const ev      = (icmEvs[idx] ?? 0) * 100;
+                        const chipPct = stacks.reduce((a, b) => a + b, 0) > 0
+                          ? (stacks[idx] / stacks.reduce((a, b) => a + b, 0)) * 100
+                          : 0;
+                        const diff    = ev - chipPct; // ICM EV vs 칩 비율 차이
+                        return (
+                          <div
+                            key={player.id}
+                            className={`flex items-center gap-2 px-3 py-2 rounded-lg ${
+                              player.isHero
+                                ? "bg-emerald-900/30 border border-emerald-800"
+                                : "bg-slate-800/50"
+                            }`}
+                          >
+                            <span className={`text-xs font-black w-14 shrink-0 ${player.isHero ? "text-emerald-300" : "text-slate-300"}`}>
+                              {player.isHero ? "나" : `${player.position}`}
+                            </span>
+                            <div className="flex-1 h-1.5 bg-slate-700 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full rounded-full ${player.isHero ? "bg-emerald-500" : "bg-slate-500"}`}
+                                style={{ width: `${Math.min(100, ev)}%` }}
+                              />
+                            </div>
+                            <span className={`text-xs font-bold w-12 text-right shrink-0 ${player.isHero ? "text-emerald-300" : "text-slate-300"}`}>
+                              {ev.toFixed(1)}%
+                            </span>
+                            <span className={`text-[10px] font-bold w-12 text-right shrink-0 ${
+                              diff > 0.5 ? "text-emerald-500" : diff < -0.5 ? "text-rose-500" : "text-slate-500"
+                            }`}>
+                              {diff >= 0 ? "+" : ""}{diff.toFixed(1)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <p className="text-[10px] text-slate-600 text-right">±: 칩 비율 대비 ICM EV 차이</p>
+                  </div>
+
+                  {/* ICM 콜 가이드 */}
+                  <div className="flex flex-col gap-1 border-t border-slate-800 pt-3">
+                    <span className="text-xs font-bold text-slate-400">올인 콜 기준 (ICM 조정)</span>
+                    <div className="grid grid-cols-2 gap-2">
+                      {[
+                        { label: "칩EV 기준", val: "33%", note: "상금 무관" },
+                        { label: "ICM 기준", val: `${Math.max(33, Math.round(33 + pressure * 20))}%+`, note: "압박 보정" },
+                      ].map(item => (
+                        <div key={item.label} className="bg-slate-800/60 rounded-lg px-3 py-2 flex flex-col gap-0.5">
+                          <span className="text-[10px] text-slate-500">{item.label}</span>
+                          <span className="text-sm font-black text-white">{item.val}</span>
+                          <span className="text-[10px] text-slate-500">{item.note}</span>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed mt-1">
+                      ICM 압박이 클수록 올인 콜에 더 높은 에쿼티가 필요합니다. 버블에서는 칩을 잃는 것이 상금을 잃는 것보다 훨씬 큰 손실입니다.
+                    </p>
+                  </div>
                 </div>
               </div>
             );
@@ -1428,15 +1939,13 @@ export function AIGameClient() {
               <button
                 onClick={fetchHandAnalysis}
                 disabled={handAnalysis.status === "loading"}
-                className={`w-full py-2 border font-medium rounded-xl text-xs transition-all active:scale-95 ${
+                className={`w-full py-3 font-bold rounded-xl text-sm transition-all active:scale-95 text-white ${
                   handAnalysis.status === "loading"
-                    ? "bg-slate-800 border-slate-700 text-slate-500 cursor-not-allowed"
-                    : handAnalysis.status === "done"
-                    ? "bg-violet-900/30 border-violet-700 text-violet-300 hover:bg-violet-900/50"
-                    : "bg-slate-800 border-slate-600 text-slate-300 hover:bg-slate-700"
+                    ? "bg-slate-800 text-slate-500 cursor-not-allowed border border-slate-700"
+                    : "bg-gradient-to-r from-violet-600 via-indigo-600 to-fuchsia-600 hover:from-violet-500 hover:via-indigo-500 hover:to-fuchsia-500 shadow-lg shadow-indigo-500/30"
                 }`}
               >
-                {handAnalysis.status === "loading" ? "분석 중..." : handAnalysis.status === "done" ? "🔍 재분석" : "🔍 핸드 분석"}
+                {handAnalysis.status === "loading" ? "🤖 AI 분석 중..." : handAnalysis.status === "done" ? "🔍 AI 핸드 재분석" : "🔍 AI 핸드 분석"}
               </button>
 
               {/* Analysis panel */}
@@ -1444,7 +1953,7 @@ export function AIGameClient() {
                 <div className="w-full rounded-xl border border-violet-800/50 bg-slate-900 overflow-hidden">
                   <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-800 bg-violet-900/20">
                     <span className="text-xs">🤖</span>
-                    <span className="text-xs font-bold text-violet-300">GPT-4o mini 핸드 분석</span>
+                    <span className="text-xs font-bold text-violet-300">AI 핸드 분석</span>
                     {handAnalysis.status === "loading" && (
                       <span className="ml-auto text-[10px] text-slate-500 animate-pulse">분석 중...</span>
                     )}

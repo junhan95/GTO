@@ -7,7 +7,6 @@ const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
 const STREET_LABELS: Record<string, string> = {
   rfi: "프리플랍 (RFI)",
   "3bet": "프리플랍 (3-bet 대응)",
-  blind_defense: "프리플랍 (블라인드 디펜스)",
   flop: "플랍",
   turn: "턴",
   river: "리버",
