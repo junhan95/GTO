@@ -11,7 +11,7 @@ export default function Home() {
             <span className="font-bold text-lg text-white">GTO 트레이너</span>
           </div>
           <nav className="flex gap-4 text-sm text-slate-400">
-            <Link href="/study" className="hover:text-white transition-colors">학습하기</Link>
+            <Link href="/level" className="hover:text-white transition-colors">모드 선택</Link>
             <Link href="/dashboard" className="hover:text-white transition-colors">내 통계</Link>
           </nav>
         </div>

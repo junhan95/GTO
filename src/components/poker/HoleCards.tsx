@@ -1,24 +1,39 @@
 "use client";
 
+import { useMemo } from "react";
+
 interface HoleCardsProps {
   hand: string;
   hidden?: boolean;
+  cards?: [string, string]; // actual cards e.g. ["Kh","Jd"] — overrides random suit assignment
 }
 
-const suitSymbols: Record<string, { symbol: string; color: string }> = {
-  s: { symbol: "♠", color: "text-slate-200" },
-  h: { symbol: "♥", color: "text-red-400" },
-  d: { symbol: "♦", color: "text-blue-400" },
-  c: { symbol: "♣", color: "text-green-400" },
+const SUITS = ["s", "h", "d", "c"] as const;
+type Suit = (typeof SUITS)[number];
+
+const suitSymbols: Record<Suit, { symbol: string; color: string }> = {
+  s: { symbol: "♠", color: "text-slate-700" },
+  h: { symbol: "♥", color: "text-red-500" },
+  d: { symbol: "♦", color: "text-blue-500" },
+  c: { symbol: "♣", color: "text-green-600" },
 };
 
-function parseHand(hand: string): { rank: string; suit: string }[] {
-  // Handles "AKs", "QQ", "T9o" style notation
+function randomSuit(): Suit {
+  return SUITS[Math.floor(Math.random() * 4)];
+}
+
+function randomTwoDifferentSuits(): [Suit, Suit] {
+  const s1 = Math.floor(Math.random() * 4);
+  const s2 = (s1 + 1 + Math.floor(Math.random() * 3)) % 4;
+  return [SUITS[s1], SUITS[s2]];
+}
+
+function parseHand(hand: string): { rank: string; suit: Suit }[] {
   if (hand.length === 2 && hand[0] === hand[1]) {
-    // Pocket pair like "AA", "KK"
+    const [s1, s2] = randomTwoDifferentSuits();
     return [
-      { rank: hand[0], suit: "s" },
-      { rank: hand[1], suit: "h" },
+      { rank: hand[0], suit: s1 },
+      { rank: hand[1], suit: s2 },
     ];
   }
 
@@ -27,19 +42,21 @@ function parseHand(hand: string): { rank: string; suit: string }[] {
   const suitType = hand[2] ?? "o";
 
   if (suitType === "s") {
+    const suit = randomSuit();
     return [
-      { rank: rank1, suit: "s" },
-      { rank: rank2, suit: "s" },
+      { rank: rank1, suit },
+      { rank: rank2, suit },
     ];
   }
 
+  const [s1, s2] = randomTwoDifferentSuits();
   return [
-    { rank: rank1, suit: "s" },
-    { rank: rank2, suit: "h" },
+    { rank: rank1, suit: s1 },
+    { rank: rank2, suit: s2 },
   ];
 }
 
-function PlayingCard({ rank, suit, hidden }: { rank: string; suit: string; hidden?: boolean }) {
+function PlayingCard({ rank, suit, hidden }: { rank: string; suit: Suit; hidden?: boolean }) {
   const suitInfo = suitSymbols[suit];
 
   if (hidden) {
@@ -54,14 +71,14 @@ function PlayingCard({ rank, suit, hidden }: { rank: string; suit: string; hidde
 
   return (
     <div className="w-16 h-24 rounded-lg bg-white border-2 border-slate-300 shadow-lg flex flex-col p-1.5">
-      <div className={`text-lg font-bold leading-none ${suitInfo.color} text-slate-900`}>
+      <div className="text-lg font-bold leading-none">
         <span className="text-slate-900 font-black">{rank}</span>
         <span className={`text-sm ${suitInfo.color}`}>{suitInfo.symbol}</span>
       </div>
       <div className={`flex-1 flex items-center justify-center text-3xl ${suitInfo.color}`}>
         {suitInfo.symbol}
       </div>
-      <div className={`text-lg font-bold leading-none rotate-180 ${suitInfo.color}`}>
+      <div className="text-lg font-bold leading-none rotate-180">
         <span className="text-slate-900 font-black">{rank}</span>
         <span className={`text-sm ${suitInfo.color}`}>{suitInfo.symbol}</span>
       </div>
@@ -69,8 +86,14 @@ function PlayingCard({ rank, suit, hidden }: { rank: string; suit: string; hidde
   );
 }
 
-export function HoleCards({ hand, hidden = false }: HoleCardsProps) {
-  const cards = parseHand(hand);
+const SUIT_MAP: Record<string, Suit> = { h: "h", d: "d", s: "s", c: "c" };
+
+export function HoleCards({ hand, hidden = false, cards: explicitCards }: HoleCardsProps) {
+  // useMemo ensures suits are randomized once per hand change, not on every render
+  const randomCards = useMemo(() => parseHand(hand), [hand]);
+  const cards = explicitCards
+    ? explicitCards.map(c => ({ rank: c[0], suit: SUIT_MAP[c[1]] ?? "s" as Suit }))
+    : randomCards;
 
   return (
     <div className="flex gap-2 items-center justify-center">

@@ -15,7 +15,7 @@ interface RangeGridProps {
 function getHandKey(rank1: string, rank2: string, i: number, j: number): string {
   if (i === j) return `${rank1}${rank2}`;
   if (i < j) return `${rank1}${rank2}s`;
-  return `${rank1}${rank2}o`;
+  return `${rank2}${rank1}o`; // 높은 랭크(rank2)가 항상 앞에 오도록 포맷 보정
 }
 
 function getActionFrequency(data: RangeData, hand: string): number {
@@ -24,8 +24,7 @@ function getActionFrequency(data: RangeData, hand: string): number {
   return handData.open ?? handData.threebet ?? 0;
 }
 
-function getCellColor(freq: number, isHighlighted: boolean): string {
-  if (isHighlighted) return "bg-yellow-400 text-slate-900";
+function getCellColor(freq: number): string {
   if (freq === 0) return "bg-slate-800 text-slate-600";
   if (freq >= 0.9) return "bg-emerald-600 text-white";
   if (freq >= 0.6) return "bg-emerald-700/80 text-emerald-100";
@@ -39,26 +38,36 @@ export function RangeGrid({ rangeData, highlightHand, title }: RangeGridProps) {
       {title && (
         <h3 className="text-sm font-semibold text-slate-300">{title}</h3>
       )}
-      <div className="overflow-x-auto">
-        <div className="inline-grid gap-0.5" style={{ gridTemplateColumns: `repeat(13, minmax(0, 1fr))` }}>
-          {RANKS.map((rank1, i) =>
-            RANKS.map((rank2, j) => {
-              const hand = getHandKey(rank1, rank2, i, j);
-              const freq = getActionFrequency(rangeData, hand);
-              const isHighlighted = hand === highlightHand;
+      <div
+        className="grid w-full gap-px"
+        style={{ gridTemplateColumns: `repeat(13, 1fr)` }}
+      >
+        {RANKS.map((rank1, i) =>
+          RANKS.map((rank2, j) => {
+            const hand = getHandKey(rank1, rank2, i, j);
+            const freq = getActionFrequency(rangeData, hand);
+            const isHighlighted = hand === highlightHand;
 
-              return (
-                <div
-                  key={hand}
-                  title={`${hand}: ${Math.round(freq * 100)}%`}
-                  className={`w-6 h-6 text-[9px] flex items-center justify-center rounded-sm font-mono cursor-default transition-all ${getCellColor(freq, isHighlighted)}`}
-                >
-                  {hand.length <= 3 ? hand.slice(0, 2) : hand.slice(0, 2)}
-                </div>
-              );
-            })
-          )}
-        </div>
+            return (
+              <div
+                key={hand}
+                title={`${hand}: ${Math.round(freq * 100)}%`}
+                className={`aspect-square text-[8px] flex items-center justify-center rounded-sm font-mono cursor-default transition-all relative ${
+                  getCellColor(freq)
+                } ${
+                  isHighlighted
+                    ? "ring-2 ring-red-500 ring-offset-[1px] ring-offset-slate-950 z-10 scale-110 shadow-md shadow-red-500/50"
+                    : ""
+                }`}
+              >
+                {hand.slice(0, 2)}
+                {isHighlighted && (
+                  <span className="absolute -top-1.5 -right-1.5 w-2 h-2 bg-red-500 rounded-full border border-slate-950" />
+                )}
+              </div>
+            );
+          })
+        )}
       </div>
       {/* Legend */}
       <div className="flex gap-3 text-xs text-slate-400">
