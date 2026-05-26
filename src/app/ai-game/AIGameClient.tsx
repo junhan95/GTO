@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   createShuffledDeck, cardsToHandString, getPositionLabel,
   SUIT_SYMBOLS, SUIT_COLORS, Card, rankValue,
@@ -693,7 +694,10 @@ function SeatBadge({ player, isActive, showCards, isWinner, street, isPeeking }:
 // ─── Main client ─────────────────────────────────────────────────────────────
 
 export function AIGameClient() {
+  const router = useRouter();
   const [config, setConfig] = useState<SetupConfig>(DEFAULT_CONFIG);
+  const [showExitConfirm, setShowExitConfirm] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
 
   const [state, setState] = useState<GameState>({
     phase: "setup",
@@ -1549,11 +1553,186 @@ export function AIGameClient() {
         </div>
       )}
 
+      {/* Exit confirmation modal */}
+      {showExitConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl p-7 flex flex-col gap-5 shadow-2xl w-72">
+            <div className="flex flex-col gap-1.5 text-center">
+              <span className="text-2xl">🃏</span>
+              <h2 className="text-base font-black text-white">게임을 종료하시겠습니까?</h2>
+              <p className="text-xs text-slate-400">현재 핸드 진행 상황이 저장되지 않을 수 있습니다.</p>
+            </div>
+            <div className="flex flex-col gap-2">
+              <button
+                onClick={() => setShowExitConfirm(false)}
+                className="w-full py-2.5 rounded-xl font-black text-sm bg-emerald-700 hover:bg-emerald-600 text-white transition-all active:scale-95"
+              >
+                계속하기
+              </button>
+              <button
+                onClick={() => router.push("/level")}
+                className="w-full py-2.5 rounded-xl font-black text-sm bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-300 transition-all active:scale-95"
+              >
+                나가기
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Settings modal */}
+      {showSettings && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl p-6 flex flex-col gap-5 shadow-2xl w-80 max-h-[92vh] overflow-y-auto">
+            {/* Title */}
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-black text-white">게임 설정</h2>
+              <button onClick={() => setShowSettings(false)} className="text-slate-500 hover:text-white text-lg leading-none transition-colors">✕</button>
+            </div>
+
+            {/* Current game status */}
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-800/50 border border-slate-700/60 rounded-xl px-4 py-3">
+              {[
+                { label: "게임 타입",  value: state.config.gameType === "cash" ? "캐쉬 게임" : "토너먼트" },
+                { label: "플레이어",   value: `${state.players.length}인` },
+                { label: "현재 핸드",  value: `#${state.handNum}` },
+                { label: "블라인드 Lv", value: `Lv.${state.blindLevel}` },
+                { label: "블라인드",   value: `${state.smallBlind}/${state.bigBlind}bb` },
+                { label: "내 스택",    value: hero ? `${hero.chips.toFixed(1)}bb` : "-" },
+              ].map(({ label, value }) => (
+                <div key={label} className="flex flex-col gap-0.5">
+                  <span className="text-[9px] font-bold text-slate-500 uppercase tracking-wider">{label}</span>
+                  <span className="text-xs font-bold text-slate-200">{value}</span>
+                </div>
+              ))}
+            </div>
+
+            {/* AI 난이도 */}
+            <div className="flex flex-col gap-2">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">AI 난이도</p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(["easy", "medium", "hard"] as const).map(d => (
+                  <button
+                    key={d}
+                    onClick={() => setState(s => ({ ...s, config: { ...s.config, difficulty: d } }))}
+                    className={`py-2 rounded-xl text-xs font-black border transition-all ${
+                      state.config.difficulty === d
+                        ? d === "easy" ? "bg-emerald-700 border-emerald-500 text-white"
+                          : d === "medium" ? "bg-amber-700 border-amber-500 text-white"
+                          : "bg-rose-700 border-rose-500 text-white"
+                        : "bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700"
+                    }`}
+                  >
+                    {d === "easy" ? "쉬움" : d === "medium" ? "보통" : "어려움"}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 오픈 레이즈 */}
+            <div className="flex flex-col gap-2">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">오픈 레이즈 크기</p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {([2, 2.5, 3] as const).map(r => (
+                  <button
+                    key={r}
+                    onClick={() => setState(s => ({ ...s, config: { ...s.config, openRaise: r } }))}
+                    className={`py-2 rounded-xl text-xs font-black border transition-all ${
+                      state.config.openRaise === r
+                        ? "bg-blue-700 border-blue-500 text-white"
+                        : "bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700"
+                    }`}
+                  >
+                    {r}bb
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 앤티 */}
+            <div className="flex flex-col gap-2">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">앤티</p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {([0, 0.5, 1] as const).map(a => (
+                  <button
+                    key={a}
+                    onClick={() => setState(s => ({ ...s, config: { ...s.config, ante: a } }))}
+                    className={`py-2 rounded-xl text-xs font-black border transition-all ${
+                      state.config.ante === a
+                        ? "bg-violet-700 border-violet-500 text-white"
+                        : "bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700"
+                    }`}
+                  >
+                    {a === 0 ? "없음" : `${a}bb`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <p className="text-[10px] text-slate-600 text-center">↑ 위 항목은 다음 핸드부터 적용됩니다.</p>
+
+            {/* Divider — new-game settings */}
+            <div className="flex items-center gap-2">
+              <div className="flex-1 h-px bg-slate-700/60" />
+              <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest whitespace-nowrap">새 게임부터 적용</span>
+              <div className="flex-1 h-px bg-slate-700/60" />
+            </div>
+
+            {/* 게임 타입 */}
+            <div className="flex flex-col gap-2">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">게임 타입</p>
+              <div className="grid grid-cols-2 gap-1.5">
+                {(["cash", "tournament"] as const).map(t => (
+                  <button
+                    key={t}
+                    onClick={() => setState(s => ({ ...s, config: { ...s.config, gameType: t } }))}
+                    className={`py-2 rounded-xl text-xs font-black border transition-all ${
+                      state.config.gameType === t
+                        ? "bg-cyan-700 border-cyan-500 text-white"
+                        : "bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700"
+                    }`}
+                  >
+                    {t === "cash" ? "캐쉬 게임" : "토너먼트"}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 플레이어 수 */}
+            <div className="flex flex-col gap-2">
+              <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">플레이어 수</p>
+              <div className="grid grid-cols-4 gap-1.5">
+                {([2, 4, 6, 9] as const).map(n => (
+                  <button
+                    key={n}
+                    onClick={() => setState(s => ({ ...s, config: { ...s.config, numPlayers: n } }))}
+                    className={`py-2 rounded-xl text-xs font-black border transition-all ${
+                      state.config.numPlayers === n
+                        ? "bg-indigo-700 border-indigo-500 text-white"
+                        : "bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700"
+                    }`}
+                  >
+                    {n}인
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              onClick={() => setShowSettings(false)}
+              className="w-full py-2.5 rounded-xl font-black text-sm bg-slate-700 hover:bg-slate-600 text-white transition-all active:scale-95"
+            >
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Header */}
       <header className="border-b border-slate-800 px-4 py-3 bg-slate-900/60 sticky top-0 z-20">
         <div className="max-w-4xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <Link href="/level" className="text-slate-500 hover:text-white text-sm transition-colors">← 메뉴</Link>
+            <button onClick={() => setShowExitConfirm(true)} className="text-slate-500 hover:text-white text-sm transition-colors">← 메뉴</button>
             <span className="text-slate-700">|</span>
             <span className="text-sm font-bold text-white">AI 가상게임</span>
             <span className="text-xs text-slate-500">핸드 #{state.handNum}</span>
@@ -1596,6 +1775,16 @@ export function AIGameClient() {
                 </button>
               );
             })()}
+            {/* Settings gear button */}
+            <button
+              onClick={() => setShowSettings(true)}
+              title="설정"
+              className="ml-1 w-7 h-7 flex items-center justify-center rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 hover:border-slate-500 text-slate-400 hover:text-white transition-all"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12 15.5A3.5 3.5 0 0 1 8.5 12 3.5 3.5 0 0 1 12 8.5a3.5 3.5 0 0 1 3.5 3.5 3.5 3.5 0 0 1-3.5 3.5m7.43-2.92c.04-.34.07-.68.07-1.08s-.03-.74-.07-1.08l2.32-1.84c.21-.16.27-.46.13-.7l-2.2-3.84c-.14-.23-.42-.32-.66-.23l-2.74 1.1c-.57-.44-1.19-.8-1.86-1.08L14.85 2.1c-.05-.26-.29-.46-.57-.46h-4.4c-.28 0-.52.2-.57.46l-.42 2.73c-.67.28-1.29.64-1.86 1.08L4.29 4.81c-.24-.09-.52 0-.66.23L1.43 8.88c-.14.24-.08.54.13.7l2.32 1.84c-.04.34-.07.69-.07 1.08s.03.74.07 1.08L1.56 15.42c-.21.16-.27.46-.13.7l2.2 3.84c.14.23.42.32.66.23l2.74-1.1c.57.44 1.19.8 1.86 1.08l.42 2.73c.05.26.29.46.57.46h4.4c.28 0 .52-.2.57-.46l.42-2.73c.67-.28 1.29-.64 1.86-1.08l2.74 1.1c.24.09.52 0 .66-.23l2.2-3.84c.14-.24.08-.54-.13-.7l-2.32-1.84z"/>
+              </svg>
+            </button>
           </div>
         </div>
       </header>
