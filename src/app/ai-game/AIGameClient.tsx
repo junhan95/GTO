@@ -15,6 +15,12 @@ import {
   PAYOUT_STRUCTURES,
   isPushFoldSituation,
 } from "@/lib/gto/icm";
+import {
+  type ReplayStep,
+  type SavedHandRecord,
+  HAND_HISTORY_KEY,
+  MAX_SAVED_HANDS,
+} from "@/lib/replay";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -726,6 +732,85 @@ export function AIGameClient() {
   const [showPostflopModal, setShowPostflopModal] = useState(false);
   const [showPeekCards, setShowPeekCards] = useState(false);
   const [showIcmModal, setShowIcmModal] = useState(false);
+
+  // ── Replay capture ────────────────────────────────────────────────────────
+  const handReplayStepsRef = useRef<ReplayStep[]>([]);
+  const lastSavedLogIdxRef = useRef(0);
+  const handSavedRef       = useRef(false);
+  const lastHandNumRef     = useRef(-1);
+
+  useEffect(() => {
+    if (state.phase === "setup") {
+      handReplayStepsRef.current = [];
+      lastSavedLogIdxRef.current = 0;
+      handSavedRef.current = false;
+      lastHandNumRef.current = -1;
+      return;
+    }
+
+    // New hand — reset tracking
+    if (state.handNum !== lastHandNumRef.current) {
+      lastHandNumRef.current = state.handNum;
+      handReplayStepsRef.current = [];
+      lastSavedLogIdxRef.current = 0;
+      handSavedRef.current = false;
+    }
+
+    if (state.phase !== "playing" && state.phase !== "hand_result") return;
+
+    // Append snapshot for every new log entry batch
+    if (state.log.length > lastSavedLogIdxRef.current) {
+      const newLogLines = state.log.slice(lastSavedLogIdxRef.current);
+      lastSavedLogIdxRef.current = state.log.length;
+      const step: ReplayStep = {
+        street: state.street,
+        community: state.community.map(c => ({ rank: c.rank, suit: c.suit })),
+        pot: state.pot,
+        currentBet: state.currentBet,
+        players: state.players.map(p => ({
+          id: p.id,
+          isHero: p.isHero,
+          position: p.position,
+          chips: p.chips,
+          bet: p.bet,
+          folded: p.folded,
+          isAllIn: p.isAllIn,
+          lastAction: p.lastAction,
+          holeCards: p.holeCards
+            ? (p.holeCards.map(c => ({ rank: c.rank, suit: c.suit })) as [{ rank: string; suit: string }, { rank: string; suit: string }])
+            : null,
+        })),
+        newLogLines,
+      };
+      handReplayStepsRef.current = [...handReplayStepsRef.current, step];
+    }
+
+    // Save completed hand to localStorage
+    if (state.phase === "hand_result" && state.handResult && !handSavedRef.current) {
+      handSavedRef.current = true;
+      if (handReplayStepsRef.current.length >= 2) {
+        const record: SavedHandRecord = {
+          id: `hand_${Date.now()}_${state.handNum}`,
+          handNum: state.handNum,
+          timestamp: new Date().toISOString(),
+          gameType: state.config.gameType,
+          bigBlind: state.bigBlind,
+          numPlayers: state.players.length,
+          steps: handReplayStepsRef.current,
+          result: state.handResult,
+        };
+        try {
+          const prev: SavedHandRecord[] = JSON.parse(
+            localStorage.getItem(HAND_HISTORY_KEY) ?? "[]"
+          );
+          localStorage.setItem(
+            HAND_HISTORY_KEY,
+            JSON.stringify([record, ...prev].slice(0, MAX_SAVED_HANDS))
+          );
+        } catch { /* localStorage unavailable */ }
+      }
+    }
+  }, [state.log, state.phase, state.handNum, state.handResult]);
 
   // ── Game initialization ───────────────────────────────────────────────────
 
