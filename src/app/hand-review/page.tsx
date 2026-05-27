@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useEffect, useCallback } from "react";
+import React, { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import type { SavedHandRecord, ReplayStep, ReplayPlayerState, SerializedCard } from "@/lib/replay";
 import { HAND_HISTORY_KEY } from "@/lib/replay";
@@ -576,6 +576,84 @@ function HandListCard({
   );
 }
 
+// ─── AI review renderer ───────────────────────────────────────────────────────
+
+const SECTION_THEMES = [
+  { bg: "bg-violet-950/50", border: "border-l-violet-500",  badge: "bg-violet-800/70 text-violet-200 border-violet-700/60",  title: "text-violet-200",  dot: "text-violet-500"  },
+  { bg: "bg-blue-950/50",   border: "border-l-blue-500",    badge: "bg-blue-800/70 text-blue-200 border-blue-700/60",        title: "text-blue-200",    dot: "text-blue-500"    },
+  { bg: "bg-emerald-950/50",border: "border-l-emerald-500", badge: "bg-emerald-800/70 text-emerald-200 border-emerald-700/60",title: "text-emerald-200", dot: "text-emerald-500" },
+  { bg: "bg-amber-950/50",  border: "border-l-amber-500",   badge: "bg-amber-800/70 text-amber-200 border-amber-700/60",    title: "text-amber-200",   dot: "text-amber-500"   },
+  { bg: "bg-rose-950/50",   border: "border-l-rose-500",    badge: "bg-rose-800/70 text-rose-200 border-rose-700/60",       title: "text-rose-200",    dot: "text-rose-500"    },
+  { bg: "bg-sky-950/50",    border: "border-l-sky-500",     badge: "bg-sky-800/70 text-sky-200 border-sky-700/60",          title: "text-sky-200",     dot: "text-sky-500"     },
+] as const;
+
+function renderInline(text: string, accentClass = "text-white"): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, i) =>
+    part.startsWith("**") && part.endsWith("**")
+      ? <strong key={i} className={`font-black ${accentClass}`}>{part.slice(2, -2)}</strong>
+      : part
+  );
+}
+
+function renderAiReview(text: string): React.ReactNode {
+  const lines = text.split("\n");
+  let currentTheme = SECTION_THEMES[0];
+  const nodes: React.ReactNode[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    // Section header: **[N] Title**
+    const secMatch = line.match(/^\*\*\[(\d+)\]\s+(.+?)\*\*\s*$/);
+    if (secMatch) {
+      const num = parseInt(secMatch[1], 10);
+      const t = SECTION_THEMES[Math.min(num - 1, SECTION_THEMES.length - 1)];
+      currentTheme = t;
+      nodes.push(
+        <div key={i} className={`mt-6 first:mt-0 flex items-center gap-2.5 px-3 py-2.5 rounded-xl border-l-4 ${t.border} ${t.bg}`}>
+          <span className={`text-[10px] font-black px-2 py-0.5 rounded-full border shrink-0 ${t.badge}`}>{num}</span>
+          <span className={`text-sm font-black tracking-tight ${t.title}`}>{secMatch[2]}</span>
+        </div>
+      );
+      continue;
+    }
+
+    // Bold-only line (e.g. section title variant without brackets)
+    const boldOnly = line.match(/^\*\*(.+?)\*\*\s*$/);
+    if (boldOnly) {
+      nodes.push(
+        <p key={i} className={`mt-4 font-black text-sm ${currentTheme.title}`}>{boldOnly[1]}</p>
+      );
+      continue;
+    }
+
+    // List item
+    if (line.startsWith("- ")) {
+      nodes.push(
+        <div key={i} className="flex items-start gap-2 pl-1">
+          <span className={`shrink-0 mt-[3px] text-[10px] font-black ${currentTheme.dot}`}>▸</span>
+          <span className="text-[13px] text-slate-300 leading-relaxed">{renderInline(line.slice(2), currentTheme.title)}</span>
+        </div>
+      );
+      continue;
+    }
+
+    // Empty line
+    if (line.trim() === "") {
+      nodes.push(<div key={i} className="h-1.5" />);
+      continue;
+    }
+
+    // Regular paragraph
+    nodes.push(
+      <p key={i} className="text-[13px] text-slate-300 leading-relaxed">{renderInline(line, currentTheme.title)}</p>
+    );
+  }
+
+  return <div className="flex flex-col gap-1.5">{nodes}</div>;
+}
+
 // ─── Main page ────────────────────────────────────────────────────────────────
 
 export default function HandReviewPage() {
@@ -587,16 +665,18 @@ export default function HandReviewPage() {
   const [whatIf, setWhatIf]       = useState<WifState | null>(null);
   const [filterResult, setFilterResult] = useState<"all" | "win" | "loss">("all");
   const [sortByBb, setSortByBb]   = useState(false);
+  const [showAiReview, setShowAiReview] = useState(false);
+  const [aiReviewLoading, setAiReviewLoading] = useState(false);
+  const [aiReviewText, setAiReviewText] = useState("");
+  const aiReviewAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setMounted(true);
     try {
       const raw = localStorage.getItem(HAND_HISTORY_KEY) ?? "[]";
       const loaded: SavedHandRecord[] = JSON.parse(raw);
-      // 포스트플랍(플랍 이상)에 도달한 핸드만 표시
-      const postflop = loaded.filter(h => h.steps.some(s => s.street !== "preflop"));
-      setHands(postflop);
-      if (postflop.length > 0) setSelectedId(postflop[0].id);
+      setHands(loaded);
+      if (loaded.length > 0) setSelectedId(loaded[0].id);
     } catch {}
   }, []);
 
@@ -727,6 +807,73 @@ export default function HandReviewPage() {
     setSelectedId(null);
     setStepIdx(0);
   }, []);
+
+  const handleAiReview = useCallback(async () => {
+    if (!selectedHand) return;
+    const firstStep = selectedHand.steps[0];
+    const lastStep  = selectedHand.steps[selectedHand.steps.length - 1];
+    const heroPlayer = firstStep?.players.find(p => p.isHero);
+    const heroId     = heroPlayer?.id ?? 0;
+    const heroWon    = selectedHand.result.some(r => r.winnerId === heroId);
+    const totalPot   = selectedHand.result.reduce((s, r) => s + r.amount, 0);
+    const handName   = selectedHand.result.find(r => r.winnerId === heroId)?.handName
+      ?? selectedHand.result[0]?.handName ?? "";
+
+    const heroCards = heroPlayer?.holeCards
+      ? [
+          `${heroPlayer.holeCards[0].rank}${SUIT_SYMBOLS[heroPlayer.holeCards[0].suit] ?? heroPlayer.holeCards[0].suit}`,
+          `${heroPlayer.holeCards[1].rank}${SUIT_SYMBOLS[heroPlayer.holeCards[1].suit] ?? heroPlayer.holeCards[1].suit}`,
+        ]
+      : [];
+    const community = lastStep.community.map(
+      c => `${c.rank}${SUIT_SYMBOLS[c.suit] ?? c.suit}`
+    );
+    const log: string[] = [];
+    for (const step of selectedHand.steps) log.push(...step.newLogLines);
+    const startStack = heroPlayer?.chips ?? 100;
+
+    setShowAiReview(true);
+    setAiReviewText("");
+    setAiReviewLoading(true);
+    aiReviewAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiReviewAbortRef.current = controller;
+
+    try {
+      const res = await fetch("/api/analyze-game", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          heroCards,
+          heroPosition: heroPlayer?.position ?? "",
+          community,
+          log,
+          heroWon,
+          handName,
+          totalPot,
+          startStack,
+        }),
+      });
+      if (!res.ok) throw new Error("API 오류");
+      const reader = res.body?.getReader();
+      if (!reader) throw new Error("스트림 없음");
+      const decoder = new TextDecoder();
+      let text = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+        setAiReviewText(text);
+      }
+    } catch (err: unknown) {
+      if (err instanceof Error && err.name !== "AbortError") {
+        setAiReviewText("AI 분석 중 오류가 발생했습니다. API 키를 확인하세요.");
+      }
+    } finally {
+      setAiReviewLoading(false);
+    }
+  }, [selectedHand]);
 
   if (!mounted) {
     return (
@@ -870,6 +1017,28 @@ export default function HandReviewPage() {
                   ))}
                 </div>
                 <div className="flex items-center gap-3">
+                  {/* AI 복기 button */}
+                  <button
+                    onClick={handleAiReview}
+                    disabled={aiReviewLoading}
+                    className={`flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded-lg border transition-all ${
+                      aiReviewLoading
+                        ? "bg-violet-900/30 border-violet-700/40 text-violet-400/50 cursor-not-allowed"
+                        : "bg-violet-900/40 border-violet-700/60 text-violet-300 hover:bg-violet-800/50 hover:border-violet-600 active:scale-95"
+                    }`}
+                  >
+                    {aiReviewLoading ? (
+                      <>
+                        <span className="animate-spin inline-block w-3 h-3 border border-violet-400 border-t-transparent rounded-full" />
+                        <span>분석 중...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>✦</span>
+                        <span>AI 복기</span>
+                      </>
+                    )}
+                  </button>
                   {/* Show all cards toggle */}
                   <button
                     onClick={() => setShowAllCards(v => !v)}
@@ -1172,6 +1341,49 @@ export default function HandReviewPage() {
           )}
         </div>
       </div>
+
+      {/* AI 복기 modal */}
+      {showAiReview && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/75 backdrop-blur-sm p-4 overflow-y-auto">
+          <div className="w-full max-w-2xl bg-slate-900 border border-violet-800/50 rounded-2xl shadow-2xl my-8 flex flex-col">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800 shrink-0">
+              <div className="flex items-center gap-3">
+                <span className="text-violet-300 font-black text-sm">✦ AI 복기</span>
+                {selectedHand && (
+                  <span className="text-[10px] text-slate-500 bg-slate-800 px-2 py-0.5 rounded-full border border-slate-700">
+                    핸드 #{selectedHand.handNum}
+                  </span>
+                )}
+                {aiReviewLoading && (
+                  <span className="flex items-center gap-1.5 text-[10px] text-violet-400/70">
+                    <span className="animate-pulse">●</span>
+                    분석 중...
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={() => { aiReviewAbortRef.current?.abort(); setShowAiReview(false); }}
+                className="text-slate-500 hover:text-white transition-colors px-2.5 py-1 rounded-lg border border-slate-700 hover:border-slate-500 text-xs font-semibold"
+              >
+                ✕ 닫기
+              </button>
+            </div>
+            <div className="px-5 py-5 overflow-y-auto max-h-[70vh]">
+              {aiReviewText ? (
+                renderAiReview(aiReviewText)
+              ) : aiReviewLoading ? (
+                <div className="flex flex-col gap-3">
+                  {[...Array(6)].map((_, i) => (
+                    <div key={i} className={`h-4 rounded-lg bg-slate-800 animate-pulse`} style={{ width: `${70 + (i % 3) * 15}%`, opacity: 1 - i * 0.1 }} />
+                  ))}
+                </div>
+              ) : (
+                <span className="text-slate-600 italic text-sm">분석 결과가 여기에 표시됩니다.</span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

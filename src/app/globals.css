@@ -38,3 +38,16 @@ body {
     border-color: #fde68a;
   }
 }
+
+/* Card reveal: flips in from below when showdown is reached */
+@keyframes cardReveal {
+  0%   { transform: translateY(18px) scale(0.86) rotateY(90deg); opacity: 0; }
+  55%  { transform: translateY(-4px) scale(1.05) rotateY(0deg);  opacity: 1; }
+  100% { transform: translateY(0)    scale(1)    rotateY(0deg);  opacity: 1; }
+}
+
+/* Winning hand cards lift up with golden glow */
+@keyframes cardLift {
+  0%   { transform: translateY(0) scale(1);     box-shadow: none;                                                                          border-color: #cbd5e1; }
+  100% { transform: translateY(-10px) scale(1.06); box-shadow: 0 0 0 2px #fbbf24, 0 6px 20px rgba(251,191,36,0.7), 0 0 32px rgba(251,191,36,0.35); border-color: #fbbf24; }
+}

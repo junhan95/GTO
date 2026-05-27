@@ -117,6 +117,20 @@ export function evaluateBestHand(holeCards: [Card, Card], community: Card[]): Ha
   return best;
 }
 
+/** Returns the 5 cards that make up the player's best hand */
+export function getBestHandCards(holeCards: [Card, Card], community: Card[]): Card[] {
+  const all = [...holeCards, ...community];
+  const size = Math.min(all.length, 7);
+  const combos = getCombinations(all.slice(0, size), Math.min(size, 5));
+  let bestScore = -1;
+  let bestCards: Card[] = [];
+  for (const combo of combos) {
+    const r = evaluate5(combo);
+    if (r.score > bestScore) { bestScore = r.score; bestCards = combo; }
+  }
+  return bestCards;
+}
+
 /** Returns 0–1 normalized hand strength based on rank category */
 export function handStrengthNorm(result: HandResult): number {
   return result.rank / HandRank.STRAIGHT_FLUSH;

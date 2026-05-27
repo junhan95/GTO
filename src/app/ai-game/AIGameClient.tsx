@@ -1,13 +1,13 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   createShuffledDeck, cardsToHandString, getPositionLabel,
   SUIT_SYMBOLS, SUIT_COLORS, Card, rankValue,
 } from "@/lib/poker/deck";
-import { evaluateBestHand, handStrengthNorm, calculateEquity } from "@/lib/poker/eval";
+import { evaluateBestHand, handStrengthNorm, calculateEquity, getBestHandCards } from "@/lib/poker/eval";
 import rfiRanges from "@/data/ranges/rfi.json";
 import { RangeGrid } from "@/components/poker/RangeGrid";
 import {
@@ -111,13 +111,12 @@ const DEFAULT_CONFIG: SetupConfig = {
   ante:            0,
   openRaise:       2.5,
   difficulty:      "medium",
-  payoutStructure: "sng-6",
+  payoutStructure: "winner-take-all",
 };
 
 const PAYOUT_STRUCTURE_OPTIONS = [
-  { value: "sng-6",           label: "SNG — 3인 지급",   desc: "50% / 30% / 20%" },
-  { value: "mtt",             label: "MTT — 다인 지급",   desc: "30% ~ 2% (9자리)" },
-  { value: "winner-take-all", label: "위너 테이크 올",     desc: "1위 100%" },
+  { value: "winner-take-all", label: "위너 테이크 올", desc: "1위 100%" },
+  { value: "sng-6",           label: "SNG",           desc: "50% / 30% / 20%" },
 ] as const;
 
 const STACK_OPTIONS  = [25, 50, 100, 200] as const;
@@ -579,14 +578,163 @@ function chipPositionList(n: number) {
   });
 }
 
+// ─── Confetti (fireworks around modal) ───────────────────────────────────────
+
+const FW_COLORS = [
+  "#fbbf24","#f59e0b","#a78bfa","#7c3aed","#34d399","#10b981",
+  "#f87171","#fb7185","#38bdf8","#0ea5e9","#f472b6","#facc15","#fff",
+];
+
+interface FWParticle {
+  x: number; y: number; vx: number; vy: number;
+  color: string; w: number; h: number;
+  life: number; decay: number;
+  rotation: number; rotSpeed: number;
+}
+
+function Confetti({ active }: { active: boolean }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    if (!active) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.width  = window.innerWidth;
+    canvas.height = window.innerHeight;
+    const ctx = canvas.getContext("2d")!;
+
+    const cx = window.innerWidth  / 2;
+    const cy = window.innerHeight / 2;
+    const particles: FWParticle[] = [];
+
+    const burst = (bx: number, by: number, count: number, speed: number) => {
+      for (let i = 0; i < count; i++) {
+        const angle  = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.6;
+        const spd    = speed * (0.5 + Math.random() * 0.9);
+        particles.push({
+          x: bx, y: by,
+          vx: Math.cos(angle) * spd,
+          vy: Math.sin(angle) * spd,
+          color: FW_COLORS[Math.floor(Math.random() * FW_COLORS.length)],
+          w: 5 + Math.random() * 6,
+          h: 3 + Math.random() * 3,
+          life: 1,
+          decay: 0.012 + Math.random() * 0.01,
+          rotation: Math.random() * Math.PI * 2,
+          rotSpeed: (Math.random() - 0.5) * 0.25,
+        });
+      }
+    };
+
+    // modal approximate bounds (modal ≈ 320×400, centered)
+    const mw = 170; const mh = 200;
+    // burst positions cycled repeatedly
+    const burstSites: [number, number, number, number][] = [
+      [cx,           cy - mh - 30, 24, 10],
+      [cx - mw - 20, cy - 60,      18,  8],
+      [cx + mw + 20, cy - 60,      18,  8],
+      [cx - mw,      cy - mh,      20,  9],
+      [cx + mw,      cy - mh,      20,  9],
+      [cx,           cy - mh - 10, 26, 11],
+      [cx - mw + 30, cy + mh - 20, 16,  8],
+      [cx + mw - 30, cy + mh - 20, 16,  8],
+    ];
+
+    const running = { current: true };
+    const timers: ReturnType<typeof setTimeout>[] = [];
+
+    const scheduleCycle = (baseDelay: number) => {
+      burstSites.forEach(([bx, by, count, speed], i) => {
+        const t = setTimeout(() => {
+          if (!running.current) return;
+          burst(bx, by, count, speed);
+        }, baseDelay + i * 180);
+        timers.push(t);
+      });
+      // schedule next cycle 1.8 s after this one starts
+      const next = setTimeout(() => {
+        if (running.current) scheduleCycle(0);
+      }, baseDelay + 1800);
+      timers.push(next);
+    };
+
+    scheduleCycle(0);
+
+    let animId: number;
+    const animate = () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      for (const p of particles) {
+        if (p.life <= 0) continue;
+        p.x  += p.vx;
+        p.y  += p.vy;
+        p.vy += 0.18;
+        p.vx *= 0.985;
+        p.rotation += p.rotSpeed;
+        p.life -= p.decay;
+
+        ctx.save();
+        ctx.globalAlpha = Math.max(0, Math.min(1, p.life * 2));
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+        ctx.restore();
+      }
+      if (running.current) animId = requestAnimationFrame(animate);
+    };
+    animId = requestAnimationFrame(animate);
+
+    return () => {
+      running.current = false;
+      cancelAnimationFrame(animId);
+      timers.forEach(clearTimeout);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    };
+  }, [active]);
+
+  if (!active) return null;
+  return (
+    <canvas
+      ref={canvasRef}
+      className="fixed inset-0 pointer-events-none"
+      style={{ zIndex: 60 }}
+    />
+  );
+}
+
 // ─── Card display ─────────────────────────────────────────────────────────────
 
-function CardFace({ card, small }: { card: Card; small?: boolean }) {
+/** Wrapper style that lifts a card up with a gold glow — applied to a parent div, not CardFace itself */
+function cardLiftStyle(active: boolean): React.CSSProperties {
+  return {
+    transition: "transform 0.42s cubic-bezier(0.22,1,0.36,1), filter 0.42s ease-out",
+    ...(active ? {
+      transform: "translateY(-10px) scale(1.06)",
+      filter: "drop-shadow(0 0 7px rgba(251,191,36,0.85)) drop-shadow(0 5px 14px rgba(251,191,36,0.45))",
+      position: "relative" as const,
+      zIndex: 10,
+    } : {}),
+  };
+}
+
+function CardFace({ card, small, highlight, revealAnim, revealDelay = 0 }: {
+  card: Card; small?: boolean; highlight?: boolean; revealAnim?: boolean; revealDelay?: number;
+}) {
   const sym = SUIT_SYMBOLS[card.suit];
   const col = SUIT_COLORS[card.suit];
   const sz = small ? "w-10 h-16 text-xs" : "w-14 h-20 text-base";
+
+  const style: React.CSSProperties = revealAnim
+    ? { animation: `cardReveal 0.55s cubic-bezier(0.22,1,0.36,1) ${revealDelay}ms both` }
+    : {};
+
   return (
-    <div className={`${sz} rounded-lg bg-white border border-slate-300 shadow flex flex-col p-1 select-none overflow-hidden`}>
+    <div
+      className={`${sz} rounded-lg bg-white shadow flex flex-col p-1 select-none overflow-hidden ${
+        highlight ? "border-2 border-amber-400" : "border border-slate-300"
+      }`}
+      style={style}
+    >
       <div className={`font-black leading-none ${col} flex gap-0.5 items-center`}>
         <span className="text-slate-900">{card.rank}</span>
         <span className={`text-xs ${col}`}>{sym}</span>
@@ -630,7 +778,10 @@ function getPositionColorClass(pos: string): string {
 
 // ─── Seat display ─────────────────────────────────────────────────────────────
 
-function SeatBadge({ player, isActive, showCards, isWinner, street, isPeeking }: { player: Player; isActive: boolean; pot?: number; showCards?: boolean; isWinner?: boolean; street?: Street; isPeeking?: boolean }) {
+function SeatBadge({ player, isActive, showCards, isWinner, street, isPeeking, bestHandKeys, winHighlight }: {
+  player: Player; isActive: boolean; pot?: number; showCards?: boolean; isWinner?: boolean;
+  street?: Street; isPeeking?: boolean; bestHandKeys?: Set<string>; winHighlight?: boolean;
+}) {
   const actionColor =
     player.lastAction === "raise" || player.lastAction === "3bet" ? "text-emerald-400"
     : player.lastAction === "fold" ? "text-red-400"
@@ -647,8 +798,14 @@ function SeatBadge({ player, isActive, showCards, isWinner, street, isPeeking }:
         {player.holeCards ? (
           heroCanSee || showCards || (player.folded === false && player.lastAction === "showdown") ? (
             <>
-              <CardFace card={player.holeCards[0]} small />
-              <CardFace card={player.holeCards[1]} small />
+              {[player.holeCards[0], player.holeCards[1]].map((hc, ci) => {
+                const hl = !!(winHighlight && bestHandKeys?.has(`${hc.rank}${hc.suit}`));
+                return (
+                  <div key={ci} style={cardLiftStyle(hl)}>
+                    <CardFace card={hc} small highlight={hl} />
+                  </div>
+                );
+              })}
             </>
           ) : (
             <>
@@ -698,6 +855,10 @@ export function AIGameClient() {
   const [config, setConfig] = useState<SetupConfig>(DEFAULT_CONFIG);
   const [showExitConfirm, setShowExitConfirm] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [rebuyUsed, setRebuyUsed] = useState(false);
+  const [heroRevealActive, setHeroRevealActive]   = useState(false);
+  const [winHighlightActive, setWinHighlightActive] = useState(false);
+  const [bestHandCardKeys, setBestHandCardKeys]   = useState<Set<string>>(new Set());
 
   const [state, setState] = useState<GameState>({
     phase: "setup",
@@ -732,6 +893,7 @@ export function AIGameClient() {
 
   const [showRaisePanel, setShowRaisePanel] = useState(false);
   const [gameOver, setGameOver] = useState<"win" | "loss" | null>(null);
+  const [heroFinish, setHeroFinish] = useState<number | null>(null); // 1 = 1st, 2 = 2nd, …
   const [showRangeModal, setShowRangeModal] = useState(false);
   const [showPostflopModal, setShowPostflopModal] = useState(false);
   const [showPeekCards, setShowPeekCards] = useState(false);
@@ -854,9 +1016,11 @@ export function AIGameClient() {
     if (newPlayers[bbIdx].chips <= 0) newPlayers[bbIdx].isAllIn = true;
 
     let pot = sbPost + bbPost;
-    const dealerPos = newPlayers[dealerIdx].position;
-    const dealerSuffix = newPlayers[dealerIdx].isHero ? " (나)" : "";
-    const initLog = [`핸드 #${handNum} 시작 — 딜러: ${dealerPos}${dealerSuffix}`];
+    const heroPlayer = newPlayers.find(p => p.isHero);
+    const heroPos = heroPlayer?.position ?? "";
+    const isHeroIP = heroPos !== "SB" && heroPos !== "BB";
+    const ipLabel = isHeroIP ? "IP" : "OOP";
+    const initLog = [`핸드 #${handNum} 시작 — 포지션: ${heroPos} (${ipLabel})`];
 
     // Blind up notification
     const isBlindUp = cfg.gameType === "tournament" && handNum > 1 && (handNum - 1) % HANDS_PER_LEVEL === 0;
@@ -1162,6 +1326,27 @@ export function AIGameClient() {
     }
   }, [handAnalysis.text]);
 
+  // ── Showdown animations ───────────────────────────────────────────────────
+  useEffect(() => {
+    if (state.phase !== "hand_result") {
+      setHeroRevealActive(false);
+      setWinHighlightActive(false);
+      setBestHandCardKeys(new Set());
+      return;
+    }
+    setHeroRevealActive(true);
+    const results = state.handResult ?? [];
+    if (results.length > 0 && state.community.length >= 3) {
+      const winnerPlayer = state.players.find(p => p.id === results[0].winnerId);
+      if (winnerPlayer?.holeCards) {
+        const bestCards = getBestHandCards(winnerPlayer.holeCards, state.community);
+        setBestHandCardKeys(new Set(bestCards.map(c => `${c.rank}${c.suit}`)));
+      }
+    }
+    const t = setTimeout(() => setWinHighlightActive(true), 650);
+    return () => clearTimeout(t);
+  }, [state.phase, state.handNum]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // ── Hand analysis fetch ───────────────────────────────────────────────────
   const fetchHandAnalysis = useCallback(async () => {
     const s = stateRef.current;
@@ -1247,12 +1432,17 @@ export function AIGameClient() {
     const { config: cfg, players, dealerIdx, handNum } = stateRef.current;
     const alive = players.filter(p => p.chips > 0.05);
     const heroAlive = alive.some(p => p.isHero);
+    const totalPlayers = cfg.numPlayers;
 
     if (!heroAlive) {
+      // finish position = alive.length + 1 (e.g. last bust out of 6 = 2nd)
+      const finish = alive.length + 1;
+      setHeroFinish(finish);
       setGameOver("loss");
       return;
     }
     if (alive.length === 1) {
+      setHeroFinish(1);
       setGameOver("win");
       return;
     }
@@ -1260,6 +1450,20 @@ export function AIGameClient() {
       setState(prev => ({ ...prev, phase: "setup" }));
       return;
     }
+    const newDealer = (dealerIdx + 1) % alive.length;
+    const refreshed = alive.map((p, i) => ({ ...p, id: i, numPlayers: alive.length }));
+    startHand({ ...cfg, numPlayers: refreshed.length }, refreshed, newDealer, handNum + 1);
+    void totalPlayers; // suppress unused warning
+  }, [startHand]);
+
+  const handleRebuy = useCallback(() => {
+    setRebuyUsed(true);
+    setGameOver(null);
+    handAnalysisAbortRef.current?.abort();
+    setHandAnalysis({ status: "idle", text: "" });
+    const { config: cfg, players, dealerIdx, handNum } = stateRef.current;
+    const rebought  = players.map(p => p.isHero ? { ...p, chips: cfg.startStack } : p);
+    const alive     = rebought.filter(p => p.chips > 0.05);
     const newDealer = (dealerIdx + 1) % alive.length;
     const refreshed = alive.map((p, i) => ({ ...p, id: i }));
     startHand({ ...cfg, numPlayers: refreshed.length }, refreshed, newDealer, handNum + 1);
@@ -1500,6 +1704,8 @@ export function AIGameClient() {
 
   const handleRestartGame = () => {
     setGameOver(null);
+    setHeroFinish(null);
+    setRebuyUsed(false);
     handAnalysisAbortRef.current?.abort();
     setHandAnalysis({ status: "idle", text: "" });
     setState(prev => ({ ...prev, phase: "setup" }));
@@ -1507,6 +1713,9 @@ export function AIGameClient() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col overflow-x-hidden">
+
+      {/* ── Confetti ──────────────────────────────────────────────────────── */}
+      <Confetti active={gameOver === "win"} />
 
       {/* ── Game Over Overlay ──────────────────────────────────────────────── */}
       {gameOver && (
@@ -1516,8 +1725,29 @@ export function AIGameClient() {
               <>
                 <span className="text-6xl">🏆</span>
                 <div className="flex flex-col gap-2">
-                  <p className="text-2xl font-black text-amber-300">게임 승리!</p>
-                  <p className="text-sm text-slate-300">게임에서 승리하였습니다.</p>
+                  <p className="text-2xl font-black text-amber-300">우승!</p>
+                  <p className="text-sm font-bold text-amber-400">🥇 1위</p>
+                  <p className="text-sm text-slate-300">토너먼트에서 우승하였습니다!</p>
+                  <p className="text-sm text-slate-400 mt-1">다시하시겠습니까?</p>
+                </div>
+              </>
+            ) : heroFinish === 2 ? (
+              <>
+                <span className="text-6xl">🥈</span>
+                <div className="flex flex-col gap-2">
+                  <p className="text-2xl font-black text-slate-300">준우승</p>
+                  <p className="text-sm font-bold text-slate-400">2위 입상</p>
+                  <p className="text-sm text-slate-300">아쉽지만 훌륭한 성적입니다.</p>
+                  <p className="text-sm text-slate-400 mt-1">다시하시겠습니까?</p>
+                </div>
+              </>
+            ) : heroFinish === 3 ? (
+              <>
+                <span className="text-6xl">🥉</span>
+                <div className="flex flex-col gap-2">
+                  <p className="text-2xl font-black text-amber-600">3위 입상</p>
+                  <p className="text-sm font-bold text-amber-700/80">3위</p>
+                  <p className="text-sm text-slate-300">상금권 내에 입상하였습니다.</p>
                   <p className="text-sm text-slate-400 mt-1">다시하시겠습니까?</p>
                 </div>
               </>
@@ -1525,21 +1755,45 @@ export function AIGameClient() {
               <>
                 <span className="text-6xl">💸</span>
                 <div className="flex flex-col gap-2">
-                  <p className="text-2xl font-black text-red-400">게임 오버</p>
+                  <p className="text-2xl font-black text-red-400">탈락</p>
+                  {heroFinish && <p className="text-sm font-bold text-red-400/80">{heroFinish}위 탈락</p>}
                   <p className="text-sm text-slate-300">스택을 모두 잃었습니다.</p>
                   <p className="text-sm text-slate-400 mt-1">다시하시겠습니까?</p>
                 </div>
               </>
             )}
-            <div className="flex gap-3 w-full">
-              <button
-                onClick={handleRestartGame}
-                className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black rounded-xl text-sm transition-all active:scale-95"
-              >다시 시작</button>
-              <button
-                onClick={() => setGameOver(null)}
-                className="px-5 py-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold rounded-xl text-sm transition-all active:scale-95"
-              >닫기</button>
+            <div className="flex flex-col gap-2 w-full">
+              {/* 리바인 버튼 — loss 상태, 미사용, 첫 블라인드 레벨(핸드 10 이하) 조건 */}
+              {gameOver === "loss" && !rebuyUsed && state.blindLevel === 1 && (
+                <button
+                  onClick={handleRebuy}
+                  className="w-full py-3 bg-amber-600 hover:bg-amber-500 text-white font-black rounded-xl text-sm transition-all active:scale-95 flex items-center justify-center gap-2"
+                >
+                  <span>♻</span>
+                  <span>리바인 (1회)</span>
+                  <span className="text-xs font-bold opacity-70">→ {state.config.startStack}bb 복구</span>
+                </button>
+              )}
+              {gameOver === "loss" && rebuyUsed && (
+                <div className="w-full py-2 text-center text-xs text-slate-500 border border-slate-800 rounded-xl">
+                  리바인 기회를 모두 사용했습니다.
+                </div>
+              )}
+              {gameOver === "loss" && !rebuyUsed && state.blindLevel > 1 && (
+                <div className="w-full py-2 text-center text-xs text-slate-500 border border-slate-800 rounded-xl">
+                  블라인드 업 이후 리바인 불가
+                </div>
+              )}
+              <div className="flex gap-3 w-full">
+                <button
+                  onClick={handleRestartGame}
+                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 text-white font-black rounded-xl text-sm transition-all active:scale-95"
+                >다시 시작</button>
+                <button
+                  onClick={() => setGameOver(null)}
+                  className="px-5 py-3 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-bold rounded-xl text-sm transition-all active:scale-95"
+                >닫기</button>
+              </div>
             </div>
           </div>
         </div>
@@ -1669,15 +1923,6 @@ export function AIGameClient() {
               </div>
             </div>
 
-            <p className="text-[10px] text-slate-600 text-center">↑ 위 항목은 다음 핸드부터 적용됩니다.</p>
-
-            {/* Divider — new-game settings */}
-            <div className="flex items-center gap-2">
-              <div className="flex-1 h-px bg-slate-700/60" />
-              <span className="text-[9px] font-bold text-slate-500 uppercase tracking-widest whitespace-nowrap">새 게임부터 적용</span>
-              <div className="flex-1 h-px bg-slate-700/60" />
-            </div>
-
             {/* 게임 타입 */}
             <div className="flex flex-col gap-2">
               <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">게임 타입</p>
@@ -1718,11 +1963,22 @@ export function AIGameClient() {
               </div>
             </div>
 
+            <p className="text-[10px] text-slate-600 text-center">↑ 모든 항목은 다음 핸드부터 적용됩니다.</p>
+
             <button
-              onClick={() => setShowSettings(false)}
-              className="w-full py-2.5 rounded-xl font-black text-sm bg-slate-700 hover:bg-slate-600 text-white transition-all active:scale-95"
+              onClick={() => {
+                setShowSettings(false);
+                const s = stateRef.current;
+                if (s.config.numPlayers !== s.players.length) {
+                  const heroChips = s.players.find(p => p.isHero)?.chips ?? s.config.startStack;
+                  const newPlayers = buildPlayers(s.config.numPlayers, 0, s.config.startStack)
+                    .map(p => p.isHero ? { ...p, chips: heroChips } : p);
+                  startHand(s.config, newPlayers, 0, s.handNum + 1);
+                }
+              }}
+              className="w-full py-2.5 rounded-xl font-black text-sm bg-emerald-700 hover:bg-emerald-600 text-white transition-all active:scale-95"
             >
-              닫기
+              적용하기
             </button>
           </div>
         </div>
@@ -1797,17 +2053,34 @@ export function AIGameClient() {
             {/* Felt */}
             <div className="absolute inset-4 rounded-[50%] bg-emerald-900 border-4 border-amber-800 shadow-2xl">
               <div className="absolute inset-3 rounded-[50%] border border-emerald-700/50" />
-              {/* Pot + community */}
-              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-                <span className="text-amber-300 text-sm font-black tracking-widest drop-shadow-sm">POT: {displayPot.toFixed(1)}bb</span>
-                {state.community.length > 0 && (
-                  <div className="flex gap-1">
-                    {state.community.map((c, i) => (
-                      <CardFace key={i} card={c} small />
-                    ))}
-                  </div>
+              {/* Pot label — upper portion of felt */}
+              <div className="absolute top-[16%] inset-x-0 flex flex-col items-center gap-0.5 pointer-events-none">
+                <span className="text-amber-300 text-sm font-black tracking-widest drop-shadow-sm">
+                  POT: {displayPot.toFixed(1)}bb
+                </span>
+                {state.config.ante > 0 && state.phase !== "hand_result" && (
+                  <span className="flex items-center gap-1 text-[10px] font-bold text-slate-300/80">
+                    <span className="inline-block w-2.5 h-2.5 rounded-full bg-violet-500 border border-violet-300/60 shadow shadow-violet-900" />
+                    ANTE {(state.config.ante * state.bigBlind).toFixed(1)}bb
+                  </span>
                 )}
               </div>
+              {/* Community cards — centered */}
+              {state.community.length > 0 && (
+                <div className="absolute inset-0 flex items-center justify-center">
+                  <div className="flex gap-1 items-end">
+                    {state.community.map((c, i) => {
+                      const k = `${c.rank}${c.suit}`;
+                      const hl = winHighlightActive && bestHandCardKeys.has(k);
+                      return (
+                        <div key={i} style={cardLiftStyle(hl)}>
+                          <CardFace card={c} small highlight={hl} />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Seats */}
@@ -1820,7 +2093,13 @@ export function AIGameClient() {
                   className="absolute transform -translate-x-1/2 -translate-y-1/2"
                   style={{ left: `${x}%`, top: `${y}%` }}
                 >
-                  <SeatBadge player={player} isActive={isActive} pot={state.pot} showCards={state.phase === "hand_result" && !player.folded} isWinner={state.phase === "hand_result" && winnerIds.has(player.id)} street={state.street} isPeeking={showPeekCards} />
+                  <SeatBadge
+                    player={player} isActive={isActive} pot={state.pot}
+                    showCards={state.phase === "hand_result" && !player.folded}
+                    isWinner={state.phase === "hand_result" && winnerIds.has(player.id)}
+                    street={state.street} isPeeking={showPeekCards}
+                    bestHandKeys={bestHandCardKeys} winHighlight={winHighlightActive}
+                  />
                 </div>
               );
             })}
@@ -1868,8 +2147,19 @@ export function AIGameClient() {
               >
                 {state.street === "preflop" || state.street === "showdown" || showPeekCards ? (
                   <>
-                    <CardFace card={hero.holeCards[0]} />
-                    <CardFace card={hero.holeCards[1]} />
+                    {[hero.holeCards[0], hero.holeCards[1]].map((hc, ci) => {
+                      const hl = winHighlightActive && bestHandCardKeys.has(`${hc.rank}${hc.suit}`);
+                      return (
+                        <div key={ci} style={cardLiftStyle(hl)}>
+                          <CardFace
+                            card={hc}
+                            revealAnim={heroRevealActive && state.street === "showdown"}
+                            revealDelay={ci * 90}
+                            highlight={hl}
+                          />
+                        </div>
+                      );
+                    })}
                   </>
                 ) : (
                   <>

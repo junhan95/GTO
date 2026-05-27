@@ -15,7 +15,6 @@ import { getSessionToken } from "@/lib/session";
 import { saveUserSession, saveUserResult, updateUserStats } from "@/lib/supabase/db";
 import { RangeGrid } from "@/components/poker/RangeGrid";
 import { RaiseSizingSlider } from "@/components/poker/RaiseSizingSlider";
-import { BoardCards } from "@/components/poker/BoardCards";
 import { PostFlopActionPanel } from "@/components/poker/PostFlopActionPanel";
 import { ActionHistoryPanel } from "@/components/poker/ActionHistoryPanel";
 import rfiRanges from "@/data/ranges/rfi.json";
@@ -734,26 +733,29 @@ export function StudyClient({
                         <Button
                           variant="fold" size="xl"
                           onClick={() => handleAction("fold")}
-                          className="flex flex-col items-center gap-1 py-5 active:scale-95 transition-transform"
+                          className="flex flex-col items-center gap-1.5 py-5 active:scale-95 transition-transform"
                         >
                           <span className="text-2xl">✕</span>
-                          <span>폴드</span>
+                          <span className="text-sm font-bold">폴드</span>
+                          <span className="text-[10px] text-red-300/70">포기</span>
                         </Button>
                         <Button
                           variant="call" size="xl"
                           onClick={() => handleAction("call")}
-                          className="flex flex-col items-center gap-1 py-5 active:scale-95 transition-transform"
+                          className="flex flex-col items-center gap-1.5 py-5 active:scale-95 transition-transform"
                         >
                           <span className="text-2xl">→</span>
-                          <span>콜</span>
+                          <span className="text-sm font-bold">콜</span>
+                          <span className="text-[10px] text-blue-300/70">따라가기</span>
                         </Button>
                         <Button
                           variant="raise" size="xl"
                           onClick={() => dispatch({ type: "SET_RAISE_SIZING", show: true })}
-                          className="flex flex-col items-center gap-1 py-5 active:scale-95 transition-transform border border-emerald-500/20"
+                          className="flex flex-col items-center gap-1.5 py-5 active:scale-95 transition-transform border border-emerald-500/20"
                         >
                           <span className="text-2xl">↑</span>
-                          <span>레이즈</span>
+                          <span className="text-sm font-bold">레이즈</span>
+                          <span className="text-[10px] text-emerald-300/70">공격하기</span>
                         </Button>
                       </div>
                     )}
